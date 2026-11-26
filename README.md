@@ -1,0 +1,36 @@
+# Ethereum Sentinel
+
+An experimental Rust workspace for outbound Ethereum DevP2P connections.
+`ethereum-protocol` is the reusable RLPx/DevP2P/eth/69 library; `sentinel` is
+a minimal CLI adapter. The client completes RLPx, exchanges DevP2P Hello and
+eth/69 Status, and exposes bounded eth/69 transaction-message codecs.
+
+## Workspace members
+
+- [`crates/ethereum-protocol/`](crates/ethereum-protocol/) — reusable protocol
+  implementation and public Rust API (`ethereum_protocol`).
+- [`apps/sentinel/`](apps/sentinel/) — CLI binary (`sentinel`), which depends
+  on the protocol library and contains no protocol implementation.
+
+Start with:
+
+- [Library API and monitor example](docs/api.md)
+- [Protocol support and limitations](docs/protocol-support.md)
+- [Architecture and workspace boundaries](docs/architecture.md)
+- [Development and local Geth testing](docs/development.md)
+- [eth/69 Status implementation notes](docs/eth69-status.md)
+- [RLPx handshake debugging report](docs/handshake-debugging.md)
+
+Run checks from the workspace root:
+
+```sh
+cargo fmt --all -- --check
+cargo test --workspace --all-targets
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo build --workspace --all-targets
+```
+
+The project is a protocol library and a demonstration executable, not a
+transaction pool, wallet, full node, or relay strategy. See the protocol
+support document before using it with chains other than the genesis-only local
+test chain.

@@ -1,0 +1,27 @@
+[package]
+name = "ethereum-protocol"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Reusable RLPx, DevP2P, and eth/69 protocol client"
+
+[dependencies]
+aes.workspace = true
+anyhow.workspace = true
+crc32fast.workspace = true
+ctr.workspace = true
+hex.workspace = true
+hmac.workspace = true
+rand.workspace = true
+rlp.workspace = true
+secp256k1.workspace = true
+sha2.workspace = true
+snap.workspace = true
+subtle.workspace = true
+tiny-keccak.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+clap.workspace = true
+serde_json.workspace = true
