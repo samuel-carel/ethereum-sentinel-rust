@@ -149,8 +149,8 @@ pub(crate) fn encode_pong() -> Result<Vec<u8>> {
 }
 
 pub(crate) fn decode_ping_or_pong_payload(payload: &[u8]) -> Result<()> {
-    let decompressed_len = snap::raw::decompress_len(payload)
-        .context("reading Snappy length for DevP2P Ping/Pong")?;
+    let decompressed_len =
+        snap::raw::decompress_len(payload).context("reading Snappy length for DevP2P Ping/Pong")?;
     anyhow::ensure!(
         decompressed_len <= MAX_PING_PONG_PAYLOAD_SIZE,
         "DevP2P Ping/Pong payload exceeds {MAX_PING_PONG_PAYLOAD_SIZE} bytes"

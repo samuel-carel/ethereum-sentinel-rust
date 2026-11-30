@@ -162,11 +162,7 @@ impl SessionManager {
         }
     }
 
-    pub async fn run<F>(
-        &self,
-        shutdown: Arc<AtomicBool>,
-        mut on_message: F,
-    ) -> Result<SessionStats>
+    pub async fn run<F>(&self, shutdown: Arc<AtomicBool>, mut on_message: F) -> Result<SessionStats>
     where
         F: FnMut(&PeerInfo, &EthMessage),
     {
@@ -232,7 +228,9 @@ impl SessionManager {
                 }
 
                 stats.reconnect_attempts += 1;
-                let delay = self.session_config.backoff_for_attempt(consecutive_failures);
+                let delay = self
+                    .session_config
+                    .backoff_for_attempt(consecutive_failures);
                 tracing::warn!(
                     stage = "SESSION_RECONNECT_SCHEDULED",
                     attempt = consecutive_failures,
