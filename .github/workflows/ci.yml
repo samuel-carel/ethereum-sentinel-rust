@@ -24,3 +24,71 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Build
         run: cargo build --workspace --all-targets
+
+  geth-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Geth
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/geth-linux-amd64-1.17.10-1df30b18.tar.gz"
+          mkdir -p "$RUNNER_TEMP/geth"
+          curl --fail --silent --show-error --location \
+            https://gethstore.blob.core.windows.net/builds/geth-linux-amd64-1.17.10-1df30b18.tar.gz \
+            --output "$archive"
+          echo "e016aca8cc391c8d5d14dc17c9af589488d99c37ed71d892213c80757935ba64  $archive" \
+            | sha256sum --check --status
+          tar -xzf "$archive" --directory "$RUNNER_TEMP/geth" --strip-components=1
+          echo "GETH_BIN=$RUNNER_TEMP/geth/geth" >> "$GITHUB_ENV"
+      - name: Initialize test chain and start Geth
+        shell: bash
+        run: |
+          set -euo pipefail
+          datadir="$RUNNER_TEMP/geth-datadir"
+          "$GETH_BIN" --datadir "$datadir" init \
+            crates/ethereum-protocol/tests/fixtures/genesis.json
+          "$GETH_BIN" --datadir "$datadir" --networkid 1337 --nodiscover \
+            --port 30303 --netrestrict 127.0.0.0/8 --nat none \
+            --http --http.addr 127.0.0.1 --http.port 8545 \
+            --http.api eth,net,web3,admin --ipcdisable \
+            > "$RUNNER_TEMP/geth.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/geth.pid"
+
+          for attempt in $(seq 1 60); do
+            node_info=$(curl --fail --silent \
+              --header 'Content-Type: application/json' \
+              --data '{"jsonrpc":"2.0","method":"admin_nodeInfo","params":[],"id":1}' \
+              http://127.0.0.1:8545/ || true)
+            if [ -n "$node_info" ]; then
+              remote_id=$(printf '%s' "$node_info" | python3 -c \
+                'import json,sys; print(json.load(sys.stdin)["result"]["enode"].split("@")[0].removeprefix("enode://"))')
+              if [ "${#remote_id}" -ne 128 ]; then
+                echo "Geth returned a node ID with an unexpected length" >&2
+                exit 1
+              fi
+              echo "GETH_REMOTE_ID=$remote_id" >> "$GITHUB_ENV"
+              echo "GETH_ENDPOINT=127.0.0.1:30303" >> "$GITHUB_ENV"
+              echo "GETH_RPC_ADDR=127.0.0.1:8545" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/geth.log"
+          echo "Geth did not become ready in 60 seconds" >&2
+          exit 1
+      - name: Run local Geth integration test
+        run: cargo test -p ethereum-protocol --test geth_status -- --ignored --nocapture
+      - name: Show Geth logs on failure
+        if: failure()
+        run: cat "$RUNNER_TEMP/geth.log"
+      - name: Stop Geth
+        if: always()
+        shell: bash
+        run: |
+          if [ -f "$RUNNER_TEMP/geth.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/geth.pid")" 2>/dev/null || true
+          fi

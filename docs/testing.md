@@ -33,7 +33,11 @@ fields, size/count limits, and public error behavior. The sentinel and monitor
 example targets are included by `--all-targets`.
 
 The GitHub Actions workflow runs formatting, workspace tests, Clippy, and
-builds on Windows and Linux.
+builds on Windows and Linux. A separate Ubuntu job downloads the pinned
+official Geth v1.17.10 binary, verifies its SHA-256 checksum, initializes the
+checked-in test genesis, starts Geth with loopback restrictions, and
+explicitly runs the otherwise-ignored integration test. The job stops Geth
+even when the test fails.
 
 ## Local Geth integration
 
