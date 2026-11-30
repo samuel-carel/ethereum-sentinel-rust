@@ -5,6 +5,7 @@ mod error;
 mod eth_message;
 mod eth_status;
 mod rlpx;
+mod session;
 mod snappy;
 
 pub use config::ConnectionConfig;
@@ -16,3 +17,6 @@ pub use eth_message::{
     Transaction,
 };
 pub use eth_status::{ETH_PROTOCOL_VERSION, EthStatus, ForkId};
+pub use session::{
+    SessionConfig, SessionManager, SessionStats, build_peer_response, is_retryable_error,
+};

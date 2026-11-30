@@ -8,7 +8,7 @@ use crate::eth_message::{self, EthMessage};
 use crate::eth_status::{ETH_PROTOCOL_VERSION, EthStatus};
 use crate::rlpx::RlpxClient;
 use anyhow::Context;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 #[derive(Clone, Debug)]
@@ -24,6 +24,7 @@ pub struct EthereumConnection {
     rlpx: RlpxClient,
     peer: PeerInfo,
     timeout: Duration,
+    last_activity: Instant,
 }
 
 impl EthereumConnection {
@@ -169,11 +170,16 @@ impl EthereumConnection {
                 status: remote_status,
             },
             timeout: config.timeout,
+            last_activity: Instant::now(),
         })
     }
 
     pub fn peer_info(&self) -> &PeerInfo {
         &self.peer
+    }
+
+    pub fn last_activity(&self) -> Instant {
+        self.last_activity
     }
 
     pub async fn send(&mut self, message: &EthMessage) -> Result<()> {
@@ -223,16 +229,27 @@ impl EthereumConnection {
     }
 
     pub async fn receive(&mut self) -> Result<EthMessage> {
+        match self.receive_for(self.timeout).await? {
+            Some(message) => Ok(message),
+            None => Err(ProtocolError::new(
+                ProtocolErrorKind::Transport,
+                anyhow::anyhow!("eth/69 message receive timed out"),
+            )),
+        }
+    }
+
+    pub async fn receive_for(&mut self, wait: Duration) -> Result<Option<EthMessage>> {
+        let deadline = Instant::now() + wait;
         loop {
-            let frame = timeout(self.timeout, self.rlpx.receive())
-                .await
-                .map_err(|_| {
-                    ProtocolError::new(
-                        ProtocolErrorKind::Transport,
-                        anyhow::anyhow!("eth/69 message receive timed out"),
-                    )
-                })?
-                .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let frame = match timeout(remaining, self.rlpx.receive()).await {
+                Ok(result) => result
+                    .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))?,
+                Err(_) => return Ok(None),
+            };
             let (code, payload) = devp2p::parse_message(&frame)
                 .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
             if code == DISCONNECT_MESSAGE_CODE {
@@ -248,6 +265,7 @@ impl EthereumConnection {
             if code == PING_MESSAGE_CODE {
                 devp2p::decode_ping_or_pong_payload(payload)
                     .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+                self.last_activity = Instant::now();
                 tracing::debug!(stage = "DEVP2P_PING_RECEIVED", "received DevP2P Ping");
                 self.send_pong().await?;
                 continue;
@@ -255,6 +273,7 @@ impl EthereumConnection {
             if code == PONG_MESSAGE_CODE {
                 devp2p::decode_ping_or_pong_payload(payload)
                     .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+                self.last_activity = Instant::now();
                 tracing::debug!(stage = "DEVP2P_PONG_RECEIVED", "received DevP2P Pong");
                 continue;
             }
@@ -264,8 +283,10 @@ impl EthereumConnection {
                     anyhow::anyhow!("unexpected DevP2P message code {code} after eth/69 Status"),
                 ));
             }
-            return eth_message::decode_message(&frame)
-                .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error));
+            self.last_activity = Instant::now();
+            let message = eth_message::decode_message(&frame)
+                .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+            return Ok(Some(message));
         }
     }
 
