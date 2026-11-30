@@ -128,7 +128,11 @@ pub fn build_peer_response(message: &EthMessage) -> Option<EthMessage> {
                 GET_RECEIPTS_CODE => RECEIPTS_CODE,
                 _ => return None,
             };
-            let request_id = extract_request_id(payload)?;
+            let request_id = match *code {
+                GET_BLOCK_HEADERS_CODE => extract_block_headers_request_id(payload)?,
+                GET_BLOCK_BODIES_CODE | GET_RECEIPTS_CODE => extract_hash_list_request_id(payload)?,
+                _ => return None,
+            };
             let mut stream = rlp::RlpStream::new_list(2);
             stream.append(&request_id);
             stream.begin_list(0);
@@ -141,12 +145,55 @@ pub fn build_peer_response(message: &EthMessage) -> Option<EthMessage> {
     }
 }
 
-fn extract_request_id(payload: &[u8]) -> Option<u64> {
+fn validate_exact_root(payload: &[u8], field_count: usize) -> Option<(u64, rlp::Rlp<'_>)> {
     let root = rlp::Rlp::new(payload);
-    if !root.is_list() || root.item_count().ok()? < 1 {
+    if !root.is_list()
+        || root.item_count().ok()? != field_count
+        || root.payload_info().ok()?.total() != payload.len()
+    {
         return None;
     }
-    root.val_at::<u64>(0).ok()
+    let request_id = root.val_at::<u64>(0).ok()?;
+    Some((request_id, root))
+}
+
+fn extract_block_headers_request_id(payload: &[u8]) -> Option<u64> {
+    let (request_id, root) = validate_exact_root(payload, 2)?;
+    let query = root.at(1).ok()?;
+    if !query.is_list() || query.item_count().ok()? != 4 {
+        return None;
+    }
+
+    let origin = query.at(0).ok()?;
+    if !origin.is_data() {
+        return None;
+    }
+    let origin_size = origin.data().ok()?.len();
+    if !(matches!(origin_size, 0..=8) || origin_size == 32) {
+        return None;
+    }
+
+    query.val_at::<u64>(1).ok()?;
+    query.val_at::<u64>(2).ok()?;
+    let reverse = query.val_at::<u8>(3).ok()?;
+    if reverse > 1 {
+        return None;
+    }
+    Some(request_id)
+}
+
+fn extract_hash_list_request_id(payload: &[u8]) -> Option<u64> {
+    let (request_id, root) = validate_exact_root(payload, 2)?;
+    let hashes = root.at(1).ok()?;
+    if !hashes.is_list() {
+        return None;
+    }
+    for index in 0..hashes.item_count().ok()? {
+        if hashes.at(index).ok()?.data().ok()?.len() != 32 {
+            return None;
+        }
+    }
+    Some(request_id)
 }
 
 pub struct SessionManager {
@@ -321,11 +368,30 @@ mod tests {
         );
         assert!(
             SessionConfig::default()
+                .with_backoff(Duration::ZERO, Duration::from_secs(30))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            SessionConfig::default()
+                .with_ping_interval(Duration::from_secs(10))
+                .with_inactivity_timeout(Duration::from_secs(10))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            SessionConfig::default()
                 .with_backoff(Duration::from_secs(10), Duration::from_secs(5))
                 .validate()
                 .is_err()
         );
         assert!(SessionConfig::default().validate().is_ok());
+        assert!(
+            SessionConfig::default()
+                .with_max_retries(Some(0))
+                .validate()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -337,6 +403,7 @@ mod tests {
         assert_eq!(config.backoff_for_attempt(3), Duration::from_secs(4));
         assert_eq!(config.backoff_for_attempt(4), Duration::from_secs(8));
         assert_eq!(config.backoff_for_attempt(5), Duration::from_secs(10));
+        assert_eq!(config.backoff_for_attempt(0), Duration::from_secs(1));
         assert_eq!(config.backoff_for_attempt(50), Duration::from_secs(10));
     }
 
@@ -361,6 +428,10 @@ mod tests {
         assert!(is_retryable_error(&ProtocolError::new(
             ProtocolErrorKind::Handshake,
             anyhow::anyhow!("timeout"),
+        )));
+        assert!(is_retryable_error(&ProtocolError::new(
+            ProtocolErrorKind::Message,
+            anyhow::anyhow!("malformed peer message"),
         )));
     }
 
@@ -391,7 +462,16 @@ mod tests {
         ] {
             let mut req_payload = rlp::RlpStream::new_list(2);
             req_payload.append(&99u64);
-            req_payload.begin_list(0);
+            if req_code == GET_BLOCK_HEADERS_CODE {
+                req_payload.begin_list(4);
+                req_payload.append(&0u64);
+                req_payload.append(&1u64);
+                req_payload.append(&0u64);
+                req_payload.append(&0u8);
+            } else {
+                req_payload.begin_list(1);
+                req_payload.append(&[0x11; 32].as_slice());
+            }
             let request = EthMessage::Other {
                 code: req_code,
                 payload: req_payload.out().to_vec(),
@@ -434,5 +514,102 @@ mod tests {
             payload: vec![0xc0],
         };
         assert!(build_peer_response(&malformed_request).is_none());
+    }
+
+    #[test]
+    fn rejects_malformed_block_headers_request_shapes() {
+        let invalid_origins = [vec![0x11; 9], vec![0x11; 31], vec![0x11; 33]];
+        for origin in invalid_origins {
+            let mut stream = rlp::RlpStream::new_list(2);
+            stream.append(&7u64);
+            stream.begin_list(4);
+            stream.append(&origin.as_slice());
+            stream.append(&1u64);
+            stream.append(&0u64);
+            stream.append(&0u8);
+            let request = EthMessage::Other {
+                code: GET_BLOCK_HEADERS_CODE,
+                payload: stream.out().to_vec(),
+            };
+            assert!(
+                build_peer_response(&request).is_none(),
+                "invalid origin width {} was accepted",
+                origin.len()
+            );
+        }
+
+        let mut reverse_stream = rlp::RlpStream::new_list(2);
+        reverse_stream.append(&8u64);
+        reverse_stream.begin_list(4);
+        reverse_stream.append(&0u64);
+        reverse_stream.append(&1u64);
+        reverse_stream.append(&0u64);
+        reverse_stream.append(&2u8);
+        assert!(
+            build_peer_response(&EthMessage::Other {
+                code: GET_BLOCK_HEADERS_CODE,
+                payload: reverse_stream.out().to_vec(),
+            })
+            .is_none()
+        );
+
+        let mut wrong_field_count = rlp::RlpStream::new_list(2);
+        wrong_field_count.append(&9u64);
+        wrong_field_count.begin_list(3);
+        wrong_field_count.append(&0u64);
+        wrong_field_count.append(&1u64);
+        wrong_field_count.append(&0u64);
+        assert!(
+            build_peer_response(&EthMessage::Other {
+                code: GET_BLOCK_HEADERS_CODE,
+                payload: wrong_field_count.out().to_vec(),
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_hash_list_requests_and_trailing_root_data() {
+        for code in [GET_BLOCK_BODIES_CODE, GET_RECEIPTS_CODE] {
+            let mut invalid_hash = rlp::RlpStream::new_list(2);
+            invalid_hash.append(&10u64);
+            invalid_hash.begin_list(1);
+            invalid_hash.append(&[0x22; 31].as_slice());
+            assert!(
+                build_peer_response(&EthMessage::Other {
+                    code,
+                    payload: invalid_hash.out().to_vec(),
+                })
+                .is_none()
+            );
+
+            let mut trailing = rlp::RlpStream::new_list(2);
+            trailing.append(&11u64);
+            trailing.begin_list(1);
+            trailing.append(&[0x33; 32].as_slice());
+            let mut payload = trailing.out().to_vec();
+            payload.push(0x80);
+            assert!(build_peer_response(&EthMessage::Other { code, payload }).is_none());
+        }
+
+        let mut second_field_is_not_list = rlp::RlpStream::new_list(2);
+        second_field_is_not_list.append(&12u64);
+        second_field_is_not_list.append(&[0x44; 32].as_slice());
+        assert!(
+            build_peer_response(&EthMessage::Other {
+                code: GET_BLOCK_BODIES_CODE,
+                payload: second_field_is_not_list.out().to_vec(),
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_interrupts_backoff_wait_immediately() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        shutdown.store(true, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        sleep_or_shutdown(Duration::from_secs(30), &shutdown).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

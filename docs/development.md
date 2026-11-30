@@ -85,3 +85,19 @@ request for a deliberately unknown hash and expects Geth's empty
 
 The ignored test is intentionally opt-in and does not start Geth itself. It
 must not be treated as passed unless run against a live local node.
+
+## Session keepalive and reconnection
+
+`SessionManager` keeps the established eth/69 connection active:
+
+- every `--ping-interval` seconds it sends a DevP2P Ping;
+- `--inactivity-timeout` closes and reconnects a peer that has not produced
+  any Ping, Pong, or eth/69 activity;
+- `--initial-backoff` and `--max-backoff` cap exponential reconnection delays;
+- `--max-retries` limits reconnection failures; omit it for unlimited retries;
+- Ctrl+C sets the shutdown flag and stops the session promptly.
+
+The session also answers passive peer requests with valid empty responses:
+PooledTransactions for unknown transaction hashes, and empty BlockHeaders,
+BlockBodies, or Receipts lists for corresponding eth/69 requests. Incoming
+request shapes are validated before a response is generated.
