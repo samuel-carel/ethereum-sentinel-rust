@@ -1,5 +1,8 @@
 use crate::config::ConnectionConfig;
-use crate::devp2p::{self, Capability, DISCONNECT_MESSAGE_CODE, ETH_MESSAGE_OFFSET, Hello};
+use crate::devp2p::{
+    self, Capability, DISCONNECT_MESSAGE_CODE, ETH_MESSAGE_OFFSET, Hello, PING_MESSAGE_CODE,
+    PONG_MESSAGE_CODE,
+};
 use crate::error::{ProtocolError, ProtocolErrorKind, Result};
 use crate::eth_message::{self, EthMessage};
 use crate::eth_status::{ETH_PROTOCOL_VERSION, EthStatus};
@@ -187,36 +190,83 @@ impl EthereumConnection {
             .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))
     }
 
-    pub async fn receive(&mut self) -> Result<EthMessage> {
-        let frame = timeout(self.timeout, self.rlpx.receive())
+    pub async fn send_ping(&mut self) -> Result<()> {
+        let frame = devp2p::encode_ping()
+            .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+        timeout(self.timeout, self.rlpx.send(&frame))
             .await
             .map_err(|_| {
                 ProtocolError::new(
                     ProtocolErrorKind::Transport,
-                    anyhow::anyhow!("eth/69 message receive timed out"),
+                    anyhow::anyhow!("DevP2P Ping send timed out"),
                 )
             })?
             .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))?;
-        let (code, payload) = devp2p::parse_message(&frame)
+        tracing::debug!(stage = "DEVP2P_PING_SENT", "sent DevP2P Ping");
+        Ok(())
+    }
+
+    pub async fn send_pong(&mut self) -> Result<()> {
+        let frame = devp2p::encode_pong()
             .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
-        if code == DISCONNECT_MESSAGE_CODE {
-            let reason = rlp::Rlp::new(payload)
-                .as_val::<u8>()
-                .context("decoding DevP2P Disconnect reason")
+        timeout(self.timeout, self.rlpx.send(&frame))
+            .await
+            .map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorKind::Transport,
+                    anyhow::anyhow!("DevP2P Pong send timed out"),
+                )
+            })?
+            .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))?;
+        tracing::debug!(stage = "DEVP2P_PONG_SENT", "sent DevP2P Pong");
+        Ok(())
+    }
+
+    pub async fn receive(&mut self) -> Result<EthMessage> {
+        loop {
+            let frame = timeout(self.timeout, self.rlpx.receive())
+                .await
+                .map_err(|_| {
+                    ProtocolError::new(
+                        ProtocolErrorKind::Transport,
+                        anyhow::anyhow!("eth/69 message receive timed out"),
+                    )
+                })?
+                .map_err(|error| ProtocolError::new(ProtocolErrorKind::Transport, error))?;
+            let (code, payload) = devp2p::parse_message(&frame)
                 .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
-            return Err(ProtocolError::new(
-                ProtocolErrorKind::PeerClosed,
-                anyhow::anyhow!("remote peer disconnected with reason {reason}"),
-            ));
+            if code == DISCONNECT_MESSAGE_CODE {
+                let reason = rlp::Rlp::new(payload)
+                    .as_val::<u8>()
+                    .context("decoding DevP2P Disconnect reason")
+                    .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+                return Err(ProtocolError::new(
+                    ProtocolErrorKind::PeerClosed,
+                    anyhow::anyhow!("remote peer disconnected with reason {reason}"),
+                ));
+            }
+            if code == PING_MESSAGE_CODE {
+                devp2p::decode_ping_or_pong_payload(payload)
+                    .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+                tracing::debug!(stage = "DEVP2P_PING_RECEIVED", "received DevP2P Ping");
+                self.send_pong().await?;
+                continue;
+            }
+            if code == PONG_MESSAGE_CODE {
+                devp2p::decode_ping_or_pong_payload(payload)
+                    .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))?;
+                tracing::debug!(stage = "DEVP2P_PONG_RECEIVED", "received DevP2P Pong");
+                continue;
+            }
+            if code < ETH_MESSAGE_OFFSET {
+                return Err(ProtocolError::new(
+                    ProtocolErrorKind::Message,
+                    anyhow::anyhow!("unexpected DevP2P message code {code} after eth/69 Status"),
+                ));
+            }
+            return eth_message::decode_message(&frame)
+                .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error));
         }
-        if code < ETH_MESSAGE_OFFSET {
-            return Err(ProtocolError::new(
-                ProtocolErrorKind::Message,
-                anyhow::anyhow!("unexpected DevP2P message code {code} after eth/69 Status"),
-            ));
-        }
-        eth_message::decode_message(&frame)
-            .map_err(|error| ProtocolError::new(ProtocolErrorKind::Message, error))
     }
 
     pub async fn close(mut self) -> Result<()> {
