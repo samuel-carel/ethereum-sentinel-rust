@@ -624,6 +624,7 @@ dependencies = [
  "ethereum-protocol",
  "hex",
  "tokio",
+ "tracing",
  "tracing-subscriber",
 ]
 
