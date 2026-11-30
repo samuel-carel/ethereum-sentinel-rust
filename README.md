@@ -4,6 +4,8 @@ An experimental Rust workspace for outbound Ethereum DevP2P connections.
 `ethereum-protocol` is the reusable RLPx/DevP2P/eth/69 library; `sentinel` is
 a minimal CLI adapter. The client completes RLPx, exchanges DevP2P Hello and
 eth/69 Status, and exposes bounded eth/69 transaction-message codecs.
+It also provides Ping/Pong keepalive, passive peer-request responses, and
+bounded automatic reconnection.
 
 ## Workspace members
 

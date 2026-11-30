@@ -11,4 +11,5 @@ clap.workspace = true
 ethereum-protocol = { path = "../../crates/ethereum-protocol" }
 hex.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -2,10 +2,14 @@ use anyhow::{Context, Result};
 
 pub(crate) const HELLO_MESSAGE_CODE: u8 = 0;
 pub(crate) const DISCONNECT_MESSAGE_CODE: u8 = 1;
+pub(crate) const PING_MESSAGE_CODE: u8 = 2;
+pub(crate) const PONG_MESSAGE_CODE: u8 = 3;
 pub(crate) const ETH_MESSAGE_OFFSET: u8 = 16;
 const DEVP2P_VERSION: u8 = 5;
 const MAX_HELLO_CAPABILITIES: usize = 64;
 const MAX_HELLO_SIZE: usize = 2048;
+const EMPTY_RLP_LIST: &[u8] = &[0xc0];
+const MAX_PING_PONG_PAYLOAD_SIZE: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Capability {
@@ -127,6 +131,43 @@ pub(crate) fn encode_disconnect() -> Vec<u8> {
     frame
 }
 
+fn encode_empty_compressed_message(code: u8) -> Result<Vec<u8>> {
+    let compressed = snap::raw::Encoder::new()
+        .compress_vec(EMPTY_RLP_LIST)
+        .context("compressing DevP2P Ping/Pong payload")?;
+    let mut frame = encode_message_code(code);
+    frame.extend_from_slice(&compressed);
+    Ok(frame)
+}
+
+pub(crate) fn encode_ping() -> Result<Vec<u8>> {
+    encode_empty_compressed_message(PING_MESSAGE_CODE)
+}
+
+pub(crate) fn encode_pong() -> Result<Vec<u8>> {
+    encode_empty_compressed_message(PONG_MESSAGE_CODE)
+}
+
+pub(crate) fn decode_ping_or_pong_payload(payload: &[u8]) -> Result<()> {
+    let decompressed_len =
+        snap::raw::decompress_len(payload).context("reading Snappy length for DevP2P Ping/Pong")?;
+    anyhow::ensure!(
+        decompressed_len <= MAX_PING_PONG_PAYLOAD_SIZE,
+        "DevP2P Ping/Pong payload exceeds {MAX_PING_PONG_PAYLOAD_SIZE} bytes"
+    );
+    let decompressed = snap::raw::Decoder::new()
+        .decompress_vec(payload)
+        .context("decompressing DevP2P Ping/Pong payload")?;
+    let list = rlp::Rlp::new(&decompressed);
+    anyhow::ensure!(
+        list.is_list()
+            && list.item_count()? == 0
+            && list.payload_info()?.total() == decompressed.len(),
+        "DevP2P Ping/Pong payload must be an empty RLP list"
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +204,30 @@ mod tests {
             (128, &[0x80][..])
         );
         assert!(parse_message(&[0xc0]).is_err());
+    }
+
+    #[test]
+    fn ping_and_pong_round_trip_with_snappy_compression() {
+        let ping = encode_ping().unwrap();
+        let (ping_code, ping_payload) = parse_message(&ping).unwrap();
+        assert_eq!(ping_code, PING_MESSAGE_CODE);
+        assert!(decode_ping_or_pong_payload(ping_payload).is_ok());
+
+        let pong = encode_pong().unwrap();
+        let (pong_code, pong_payload) = parse_message(&pong).unwrap();
+        assert_eq!(pong_code, PONG_MESSAGE_CODE);
+        assert!(decode_ping_or_pong_payload(pong_payload).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_ping_or_pong_payload() {
+        assert!(decode_ping_or_pong_payload(&[0xc0]).is_err());
+
+        let mut stream = rlp::RlpStream::new_list(1);
+        stream.append(&1u8);
+        let non_empty = snap::raw::Encoder::new()
+            .compress_vec(&stream.out())
+            .unwrap();
+        assert!(decode_ping_or_pong_payload(&non_empty).is_err());
     }
 }
