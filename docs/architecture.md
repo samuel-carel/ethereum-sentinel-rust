@@ -1,12 +1,16 @@
 # Architecture and workspace boundaries
 
-This repository is a virtual Cargo workspace with two members:
+This repository is a virtual Cargo workspace with three members:
 
 - `crates/ethereum-protocol` is the reusable library package
   `ethereum-protocol`, imported in Rust as `ethereum_protocol`.
-- `apps/sentinel` is the `sentinel` executable and depends on
-  `ethereum-protocol`. It adapts CLI arguments and output; it contains no
-  protocol implementation.
+- `crates/tx-pipeline` depends on `ethereum-protocol` and holds the
+  transaction policy the protocol library deliberately leaves out: reception
+  records, deduplication, fetching announced transactions, relay planning and
+  serving pooled transactions. It performs no I/O; see
+  [`tx-pipeline.md`](tx-pipeline.md).
+- `apps/sentinel` is the `sentinel` executable and depends on both libraries.
+  It adapts CLI arguments and output; it contains no protocol implementation.
 
 The dependency direction is one-way: applications may depend on the protocol
 library, while the protocol library must not depend on an application. Do not

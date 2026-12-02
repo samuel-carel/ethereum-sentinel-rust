@@ -11,6 +11,8 @@ bounded automatic reconnection.
 
 - [`crates/ethereum-protocol/`](crates/ethereum-protocol/) — reusable protocol
   implementation and public Rust API (`ethereum_protocol`).
+- [`crates/tx-pipeline/`](crates/tx-pipeline/) — transaction reception,
+  deduplication, fetching, relay planning and reception log (`tx_pipeline`).
 - [`apps/sentinel/`](apps/sentinel/) — CLI binary (`sentinel`), which depends
   on the protocol library and contains no protocol implementation.
 
@@ -22,6 +24,7 @@ Start with:
 - [Development and local Geth testing](docs/development.md)
 - [eth/69 Status implementation notes](docs/eth69-status.md)
 - [RLPx handshake debugging report](docs/handshake-debugging.md)
+- [Transaction pipeline: reception, deduplication and relay](docs/tx-pipeline.md)
 
 Run checks from the workspace root:
 
