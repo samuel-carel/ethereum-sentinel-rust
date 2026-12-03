@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ethereum-protocol",
+    "crates/tx-pipeline",
     "apps/sentinel",
 ]
 resolver = "3"

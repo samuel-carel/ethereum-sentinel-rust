@@ -213,6 +213,26 @@ impl SessionManager {
     where
         F: FnMut(&PeerInfo, &EthMessage),
     {
+        self.run_with_replies(shutdown, move |peer, message| {
+            on_message(peer, message);
+            Vec::new()
+        })
+        .await
+    }
+
+    /// Like [`run`](Self::run), but the callback returns messages to send back
+    /// to the peer (for example `GetPooledTransactions` after an announcement,
+    /// or a `PooledTransactions` answer). When a returned message answers the
+    /// same request as the built-in empty response of [`build_peer_response`],
+    /// the built-in response is not sent.
+    pub async fn run_with_replies<F>(
+        &self,
+        shutdown: Arc<AtomicBool>,
+        mut on_message: F,
+    ) -> Result<SessionStats>
+    where
+        F: FnMut(&PeerInfo, &EthMessage) -> Vec<EthMessage>,
+    {
         self.connection_config.validate()?;
         self.session_config.validate()?;
 
@@ -302,21 +322,26 @@ async fn run_active_session<F>(
     on_message: &mut F,
 ) -> Result<()>
 where
-    F: FnMut(&PeerInfo, &EthMessage),
+    F: FnMut(&PeerInfo, &EthMessage) -> Vec<EthMessage>,
 {
     while !shutdown.load(Ordering::Relaxed) {
         match connection.receive_for(session_config.ping_interval).await? {
             Some(message) => {
                 stats.messages_received += 1;
+                let replies = on_message(connection.peer_info(), &message);
                 if let Some(response) = build_peer_response(&message) {
                     tracing::debug!(
                         stage = "PEER_REQUEST_RECEIVED",
                         "answering incoming eth/69 peer request"
                     );
-                    connection.send(&response).await?;
+                    if !replies_answer_request(&response, &replies) {
+                        connection.send(&response).await?;
+                    }
                     stats.requests_answered += 1;
                 }
-                on_message(connection.peer_info(), &message);
+                for reply in &replies {
+                    connection.send(reply).await?;
+                }
             }
             None => {
                 let idle = connection.last_activity().elapsed();
@@ -336,6 +361,19 @@ where
         }
     }
     Ok(())
+}
+
+/// Returns `true` if one of `replies` answers the same request as `default_response`.
+fn replies_answer_request(default_response: &EthMessage, replies: &[EthMessage]) -> bool {
+    match default_response {
+        EthMessage::PooledTransactions { request_id, .. } => replies.iter().any(|reply| {
+            matches!(reply, EthMessage::PooledTransactions { request_id: id, .. } if id == request_id)
+        }),
+        EthMessage::Other { code, .. } => replies
+            .iter()
+            .any(|reply| matches!(reply, EthMessage::Other { code: c, .. } if c == code)),
+        _ => false,
+    }
 }
 
 async fn sleep_or_shutdown(mut remaining: Duration, shutdown: &AtomicBool) {
@@ -602,6 +640,30 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn callback_answer_replaces_default_empty_response() {
+        let default = EthMessage::PooledTransactions {
+            request_id: 5,
+            transactions: Vec::new(),
+        };
+        let same_request = vec![EthMessage::PooledTransactions {
+            request_id: 5,
+            transactions: Vec::new(),
+        }];
+        let other_request = vec![EthMessage::PooledTransactions {
+            request_id: 6,
+            transactions: Vec::new(),
+        }];
+        let unrelated = vec![EthMessage::GetPooledTransactions {
+            request_id: 5,
+            hashes: vec![[0x11; 32]],
+        }];
+        assert!(replies_answer_request(&default, &same_request));
+        assert!(!replies_answer_request(&default, &other_request));
+        assert!(!replies_answer_request(&default, &unrelated));
+        assert!(!replies_answer_request(&default, &[]));
     }
 
     #[tokio::test]

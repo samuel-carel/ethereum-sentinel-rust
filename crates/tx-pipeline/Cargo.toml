@@ -1,0 +1,13 @@
+[package]
+name = "tx-pipeline"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Transaction reception, deduplication, fetching and relay planning for the sentinel"
+
+[dependencies]
+ethereum-protocol = { path = "../ethereum-protocol" }
+hex.workspace = true
+serde_json.workspace = true
+tiny-keccak.workspace = true
+tracing.workspace = true

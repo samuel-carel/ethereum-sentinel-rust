@@ -3,10 +3,24 @@ use ethereum_protocol::{
     ConnectionConfig, EthMessage, EthStatus, PeerInfo, SessionConfig, SessionManager,
 };
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tracing_subscriber::EnvFilter;
+use tx_pipeline::{JsonlRecorder, PipelineConfig, TxPipeline, TxStats, unix_time_micros};
+
+struct PipelineState {
+    pipeline: TxPipeline,
+    recorder: Option<JsonlRecorder>,
+}
+
+/// Locks the shared state, recovering it if a previous holder panicked.
+fn lock_state(state: &Mutex<PipelineState>) -> MutexGuard<'_, PipelineState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const LOCAL_NETWORK_ID: u64 = 1337;
 const LOCAL_GENESIS_HASH: &str = "1a33392c3b77b01d6046d9bcb42638cf69cced478254e6b80107860b6f8fe1d9";
@@ -34,6 +48,42 @@ struct Args {
     max_backoff: u64,
     #[arg(long)]
     max_retries: Option<u32>,
+    /// Append one JSON line per transaction reception to this file.
+    #[arg(long)]
+    tx_log: Option<PathBuf>,
+    /// Name of this sentinel, written in every reception record.
+    #[arg(long, default_value = "sentinel")]
+    sentinel_id: String,
+    /// Region of this sentinel (e.g. eu-west), written in every reception record.
+    #[arg(long, default_value = "local")]
+    region: String,
+    /// Maximum number of transaction hashes remembered for deduplication.
+    #[arg(long, default_value_t = 200_000)]
+    dedup_capacity: usize,
+    /// Seconds a transaction hash is remembered for deduplication.
+    #[arg(long, default_value_t = 3600)]
+    dedup_ttl: u64,
+    /// Do not request the bodies of announced transactions.
+    #[arg(long)]
+    no_fetch: bool,
+    /// Do not relay new transactions to other peers.
+    #[arg(long)]
+    no_relay: bool,
+    /// Seconds between two transaction statistics log lines (0 disables them).
+    #[arg(long, default_value_t = 30)]
+    stats_interval: u64,
+}
+
+impl Args {
+    fn pipeline_config(&self) -> PipelineConfig {
+        PipelineConfig {
+            seen_capacity: self.dedup_capacity,
+            seen_ttl: Duration::from_secs(self.dedup_ttl),
+            fetch_enabled: !self.no_fetch,
+            relay_enabled: !self.no_relay,
+            ..PipelineConfig::default()
+        }
+    }
 }
 
 fn log_incoming_message(peer: &PeerInfo, message: &EthMessage) {
@@ -82,6 +132,25 @@ fn log_incoming_message(peer: &PeerInfo, message: &EthMessage) {
     }
 }
 
+fn log_tx_stats(stage: &str, stats: &TxStats) {
+    tracing::info!(
+        stage,
+        unique_transactions = stats.unique_transactions,
+        hashes_announced = stats.hashes_announced,
+        duplicate_ratio = format!("{:.2}", stats.announcement_duplicate_ratio()),
+        bodies_received = stats.bodies_received,
+        duplicate_bodies = stats.duplicate_bodies,
+        fetch_requests = stats.fetch_requests,
+        hashes_not_delivered = stats.hashes_not_delivered,
+        requests_served = stats.requests_served,
+        relayed_bodies = stats.relayed_bodies,
+        relayed_announcements = stats.relayed_announcements,
+        cached = stats.cached,
+        evicted = stats.evicted,
+        "transaction pipeline statistics"
+    );
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -114,6 +183,22 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_max_retries(args.max_retries);
 
+    let pipeline = TxPipeline::new(args.pipeline_config());
+    let recorder = match &args.tx_log {
+        Some(path) => {
+            tracing::info!(path = %path.display(), "writing transaction receptions");
+            Some(JsonlRecorder::create(
+                path,
+                args.sentinel_id.clone(),
+                args.region.clone(),
+            )?)
+        }
+        None => None,
+    };
+    // Shared between the session callback and the statistics timer, which must
+    // keep reporting even when no transaction message arrives.
+    let state = Arc::new(Mutex::new(PipelineState { pipeline, recorder }));
+
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_signal = Arc::clone(&shutdown);
     tokio::spawn(async move {
@@ -126,8 +211,64 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    if args.stats_interval > 0 {
+        let state = Arc::clone(&state);
+        let shutdown = Arc::clone(&shutdown);
+        let period = Duration::from_secs(args.stats_interval);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.tick().await; // the first tick completes immediately
+            while !shutdown.load(Ordering::Relaxed) {
+                ticker.tick().await;
+                let mut state = lock_state(&state);
+                state.pipeline.expire(Instant::now());
+                log_tx_stats("TX_STATS", &state.pipeline.stats());
+                if let Some(recorder) = state.recorder.as_mut()
+                    && let Err(error) = recorder.flush()
+                {
+                    tracing::warn!(%error, "failed to flush reception records");
+                }
+            }
+        });
+    }
+
     let manager = SessionManager::new(connection_config, session_config);
-    let stats = manager.run(shutdown, log_incoming_message).await?;
+    let callback_state = Arc::clone(&state);
+    let stats = manager
+        .run_with_replies(shutdown, move |peer, message| {
+            let wall_time_us = unix_time_micros();
+            let now = Instant::now();
+            log_incoming_message(peer, message);
+
+            let mut state = lock_state(&callback_state);
+            let PipelineState { pipeline, recorder } = &mut *state;
+            let actions = pipeline.on_message(peer.node_id, message, now, wall_time_us);
+            if let Some(recorder) = recorder.as_mut() {
+                for record in &actions.records {
+                    if let Err(error) = recorder.write(record, &peer.client_id) {
+                        tracing::warn!(%error, "failed to write reception record");
+                    }
+                }
+            }
+            if !actions.relay.is_empty() {
+                // The session manager drives a single peer for now; relay
+                // messages are sent once multi-peer management lands.
+                tracing::debug!(
+                    messages = actions.relay.len(),
+                    "relay planned for other peers"
+                );
+            }
+
+            actions.to_sender
+        })
+        .await?;
+
+    let mut state = lock_state(&state);
+    if let Some(recorder) = state.recorder.as_mut() {
+        recorder.flush()?;
+        tracing::info!(records = recorder.written(), "reception log flushed");
+    }
+    log_tx_stats("TX_STATS_FINAL", &state.pipeline.stats());
     tracing::info!(
         stage = "SENTINEL_STOPPED",
         connections_established = stats.connections_established,
@@ -152,5 +293,27 @@ mod tests {
         assert_eq!(args.initial_backoff, 1);
         assert_eq!(args.max_backoff, 30);
         assert_eq!(args.max_retries, None);
+    }
+
+    #[test]
+    fn parses_transaction_pipeline_flags() {
+        let args = Args::parse_from([
+            "sentinel",
+            "--remote-id",
+            &"aa".repeat(64),
+            "--tx-log",
+            "receptions.jsonl",
+            "--region",
+            "eu-west",
+            "--dedup-ttl",
+            "600",
+            "--no-relay",
+        ]);
+        assert_eq!(args.tx_log, Some(PathBuf::from("receptions.jsonl")));
+        assert_eq!(args.region, "eu-west");
+        let config = args.pipeline_config();
+        assert_eq!(config.seen_ttl, Duration::from_secs(600));
+        assert!(config.fetch_enabled);
+        assert!(!config.relay_enabled);
     }
 }

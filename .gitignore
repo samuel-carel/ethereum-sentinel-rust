@@ -22,6 +22,7 @@
 **/LOCK
 **/MANIFEST-*
 **/OPTIONS-*
+**/*.jsonl
 .env
 .env.*
 !.env.example

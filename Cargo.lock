@@ -626,6 +626,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "tx-pipeline",
 ]
 
 [[package]]
@@ -868,6 +869,17 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "tx-pipeline"
+version = "0.1.0"
+dependencies = [
+ "ethereum-protocol",
+ "hex",
+ "serde_json",
+ "tiny-keccak",
+ "tracing",
 ]
 
 [[package]]
