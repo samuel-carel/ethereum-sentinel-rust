@@ -26,6 +26,10 @@ impl PeerRegistry {
         self.peers.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+    self.peers.is_empty()
+}
+
     pub fn iter(&self) -> impl Iterator<Item = &Peer> {
         self.peers.values()
     }
@@ -50,5 +54,13 @@ mod tests {
         assert!(registry.insert(make_peer()));
         assert!(!registry.insert(make_peer()));
         assert_eq!(registry.len(), 1);
+    }
+
+    #[test]
+    fn new_registry_is_empty() {
+        let registry = PeerRegistry::new();
+
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
     }
 }
