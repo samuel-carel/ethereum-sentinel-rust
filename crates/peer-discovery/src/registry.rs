@@ -27,8 +27,8 @@ impl PeerRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-    self.peers.is_empty()
-}
+        self.peers.is_empty()
+    }
 
     pub fn iter(&self) -> impl Iterator<Item = &Peer> {
         self.peers.values()
