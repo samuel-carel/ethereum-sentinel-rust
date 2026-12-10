@@ -4,7 +4,7 @@ use crate::error::{ProtocolError, ProtocolErrorKind, Result};
 use crate::eth_message::EthMessage;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
 const GET_BLOCK_HEADERS_CODE: u8 = 3;
@@ -102,6 +102,92 @@ pub struct SessionStats {
     pub pings_sent: u64,
     pub messages_received: u64,
     pub requests_answered: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionOutcome {
+    Shutdown,
+    Disconnected,
+    HandshakeFailed,
+    Incompatible,
+    FatalError,
+}
+
+impl SessionOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Disconnected => "disconnected",
+            Self::HandshakeFailed => "handshake_failed",
+            Self::Incompatible => "incompatible",
+            Self::FatalError => "fatal_error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionAttemptRecord {
+    pub attempt: u64,
+    pub started_at_unix_ms: u64,
+    pub ended_at_unix_ms: u64,
+    pub duration_ms: u64,
+    pub endpoint: String,
+    pub remote_id: String,
+    pub outcome: SessionOutcome,
+    pub client_id: Option<String>,
+    pub client_family: String,
+    pub eth_version: Option<u16>,
+    pub peer_network_id: Option<u64>,
+    pub peer_latest_block: Option<u64>,
+    pub messages_received: u64,
+    pub pings_sent: u64,
+    pub requests_answered: u64,
+    pub failure_stage: Option<String>,
+    pub error_kind: Option<String>,
+    pub disconnect_reason: Option<String>,
+    pub disconnect_code: Option<u8>,
+    pub error_message: Option<String>,
+}
+
+#[derive(Default)]
+struct AttemptCounters {
+    messages_received: u64,
+    pings_sent: u64,
+    requests_answered: u64,
+}
+
+pub fn classify_client_family(client_id: &str) -> &'static str {
+    let normalized = client_id.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return "unknown";
+    }
+    if normalized.contains("geth") {
+        "geth"
+    } else if normalized.contains("reth") {
+        "reth"
+    } else if normalized.contains("erigon") {
+        "erigon"
+    } else if normalized.contains("nethermind") {
+        "nethermind"
+    } else if normalized.contains("besu") {
+        "besu"
+    } else if normalized.contains("nimbus") {
+        "nimbus"
+    } else {
+        "other"
+    }
+}
+
+fn unix_time_millis() -> u64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(millis).unwrap_or(u64::MAX)
+}
+
+fn duration_millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 pub fn is_retryable_error(error: &ProtocolError) -> bool {
@@ -228,27 +314,54 @@ impl SessionManager {
     pub async fn run_with_replies<F>(
         &self,
         shutdown: Arc<AtomicBool>,
-        mut on_message: F,
+        on_message: F,
     ) -> Result<SessionStats>
     where
         F: FnMut(&PeerInfo, &EthMessage) -> Vec<EthMessage>,
     {
+        self.run_with_callbacks(shutdown, on_message, |_| {}).await
+    }
+
+    /// Like [`run_with_replies`](Self::run_with_replies), and emits a
+    /// [`SessionAttemptRecord`] after every connection attempt or ended session
+    /// for multi-client diagnostics and failure analysis.
+    pub async fn run_with_callbacks<F, O>(
+        &self,
+        shutdown: Arc<AtomicBool>,
+        mut on_message: F,
+        mut on_attempt: O,
+    ) -> Result<SessionStats>
+    where
+        F: FnMut(&PeerInfo, &EthMessage) -> Vec<EthMessage>,
+        O: FnMut(&SessionAttemptRecord),
+    {
         self.connection_config.validate()?;
         self.session_config.validate()?;
 
+        let endpoint_str = self.connection_config.endpoint.to_string();
+        let remote_id_hex = hex::encode(self.connection_config.remote_id);
         let mut stats = SessionStats::default();
+        let mut attempt_number: u64 = 0;
         let mut consecutive_failures: u32 = 0;
 
         while !shutdown.load(Ordering::Relaxed) {
+            attempt_number += 1;
+            let started_at_unix_ms = unix_time_millis();
+            let started_instant = Instant::now();
+            let mut attempt_counters = AttemptCounters::default();
+
             let session_result = match EthereumConnection::connect(self.connection_config.clone())
                 .await
             {
                 Ok(mut connection) => {
                     consecutive_failures = 0;
                     stats.connections_established += 1;
+                    let peer_snapshot = connection.peer_info().clone();
                     tracing::info!(
                         stage = "SESSION_ACTIVE",
-                        client_id = %connection.peer_info().client_id,
+                        attempt = attempt_number,
+                        client_id = %peer_snapshot.client_id,
+                        client_family = classify_client_family(&peer_snapshot.client_id),
                         connections_established = stats.connections_established,
                         "peer session established"
                     );
@@ -257,17 +370,66 @@ impl SessionManager {
                         &self.session_config,
                         &shutdown,
                         &mut stats,
+                        &mut attempt_counters,
                         &mut on_message,
                     )
                     .await;
                     if shutdown.load(Ordering::Relaxed) {
                         tracing::info!(stage = "SESSION_SHUTDOWN", "closing peer session cleanly");
                         let _ = connection.close().await;
+                        let record = build_attempt_record(
+                            attempt_number,
+                            started_at_unix_ms,
+                            started_instant.elapsed(),
+                            &endpoint_str,
+                            &remote_id_hex,
+                            SessionOutcome::Shutdown,
+                            Some(&peer_snapshot),
+                            &attempt_counters,
+                            None,
+                        );
+                        log_attempt_record(&record);
+                        on_attempt(&record);
                         return Ok(stats);
+                    }
+                    if let Err(error) = &loop_result {
+                        let record = build_attempt_record(
+                            attempt_number,
+                            started_at_unix_ms,
+                            started_instant.elapsed(),
+                            &endpoint_str,
+                            &remote_id_hex,
+                            SessionOutcome::Disconnected,
+                            Some(&peer_snapshot),
+                            &attempt_counters,
+                            Some(error),
+                        );
+                        log_attempt_record(&record);
+                        on_attempt(&record);
                     }
                     loop_result
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    let outcome = match error.kind() {
+                        ProtocolErrorKind::IncompatiblePeer => SessionOutcome::Incompatible,
+                        ProtocolErrorKind::Configuration => SessionOutcome::FatalError,
+                        _ => SessionOutcome::HandshakeFailed,
+                    };
+                    let record = build_attempt_record(
+                        attempt_number,
+                        started_at_unix_ms,
+                        started_instant.elapsed(),
+                        &endpoint_str,
+                        &remote_id_hex,
+                        outcome,
+                        None,
+                        &attempt_counters,
+                        Some(&error),
+                    );
+                    log_attempt_record(&record);
+                    on_attempt(&record);
+                    Err(error)
+                }
             };
 
             if let Err(error) = session_result {
@@ -314,11 +476,78 @@ impl SessionManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_attempt_record(
+    attempt: u64,
+    started_at_unix_ms: u64,
+    elapsed: Duration,
+    endpoint: &str,
+    remote_id: &str,
+    outcome: SessionOutcome,
+    peer: Option<&PeerInfo>,
+    counters: &AttemptCounters,
+    error: Option<&ProtocolError>,
+) -> SessionAttemptRecord {
+    let client_id = peer
+        .map(|info| info.client_id.clone())
+        .or_else(|| error.and_then(|err| err.peer_client_id().map(str::to_owned)));
+    let client_family = client_id
+        .as_deref()
+        .map(classify_client_family)
+        .unwrap_or("unknown")
+        .to_owned();
+
+    SessionAttemptRecord {
+        attempt,
+        started_at_unix_ms,
+        ended_at_unix_ms: unix_time_millis(),
+        duration_ms: duration_millis(elapsed),
+        endpoint: endpoint.to_owned(),
+        remote_id: remote_id.to_owned(),
+        outcome,
+        client_id,
+        client_family,
+        eth_version: peer.map(|info| info.eth_version),
+        peer_network_id: peer.map(|info| info.status.network_id),
+        peer_latest_block: peer.map(|info| info.status.latest_block),
+        messages_received: counters.messages_received,
+        pings_sent: counters.pings_sent,
+        requests_answered: counters.requests_answered,
+        failure_stage: error.and_then(|err| err.stage().map(str::to_owned)),
+        error_kind: error.map(|err| err.kind().to_string()),
+        disconnect_reason: error
+            .and_then(|err| err.disconnect_reason())
+            .map(|reason| reason.as_str().to_owned()),
+        disconnect_code: error
+            .and_then(|err| err.disconnect_reason())
+            .map(|reason| reason.code()),
+        error_message: error.map(ToString::to_string),
+    }
+}
+
+fn log_attempt_record(record: &SessionAttemptRecord) {
+    tracing::info!(
+        stage = "SESSION_ATTEMPT_REPORT",
+        attempt = record.attempt,
+        outcome = record.outcome.as_str(),
+        client_family = %record.client_family,
+        client_id = record.client_id.as_deref().unwrap_or("unknown"),
+        duration_ms = record.duration_ms,
+        messages_received = record.messages_received,
+        pings_sent = record.pings_sent,
+        requests_answered = record.requests_answered,
+        failure_stage = record.failure_stage.as_deref().unwrap_or("none"),
+        disconnect_reason = record.disconnect_reason.as_deref().unwrap_or("none"),
+        "recorded peer session attempt"
+    );
+}
+
 async fn run_active_session<F>(
     connection: &mut EthereumConnection,
     session_config: &SessionConfig,
     shutdown: &AtomicBool,
     stats: &mut SessionStats,
+    attempt_counters: &mut AttemptCounters,
     on_message: &mut F,
 ) -> Result<()>
 where
@@ -328,6 +557,7 @@ where
         match connection.receive_for(session_config.ping_interval).await? {
             Some(message) => {
                 stats.messages_received += 1;
+                attempt_counters.messages_received += 1;
                 let replies = on_message(connection.peer_info(), &message);
                 if let Some(response) = build_peer_response(&message) {
                     tracing::debug!(
@@ -338,6 +568,7 @@ where
                         connection.send(&response).await?;
                     }
                     stats.requests_answered += 1;
+                    attempt_counters.requests_answered += 1;
                 }
                 for reply in &replies {
                     connection.send(reply).await?;
@@ -353,10 +584,13 @@ where
                             idle,
                             session_config.inactivity_timeout
                         ),
-                    ));
+                    )
+                    .with_stage("INACTIVITY_TIMEOUT")
+                    .with_peer_client_id(connection.peer_info().client_id.clone()));
                 }
                 connection.send_ping().await?;
                 stats.pings_sent += 1;
+                attempt_counters.pings_sent += 1;
             }
         }
     }
@@ -387,6 +621,7 @@ async fn sleep_or_shutdown(mut remaining: Duration, shutdown: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devp2p::DisconnectReason;
     use crate::eth_message::{decode_message, encode_message};
 
     #[test]
@@ -471,6 +706,62 @@ mod tests {
             ProtocolErrorKind::Message,
             anyhow::anyhow!("malformed peer message"),
         )));
+    }
+
+    #[test]
+    fn classifies_major_ethereum_execution_clients() {
+        assert_eq!(
+            classify_client_family("Geth/v1.15.2-stable/linux-amd64/go1.23"),
+            "geth"
+        );
+        assert_eq!(
+            classify_client_family("reth/v1.1.5-abcdef/x86_64-unknown-linux-gnu"),
+            "reth"
+        );
+        assert_eq!(
+            classify_client_family("erigon/v3.0.0-alpha/linux-amd64"),
+            "erigon"
+        );
+        assert_eq!(
+            classify_client_family("Nethermind/v1.29.0+1234/linux-x64/dotnet8.0"),
+            "nethermind"
+        );
+        assert_eq!(
+            classify_client_family("besu/v24.10.0/linux-x86_64/openjdk-java-21"),
+            "besu"
+        );
+        assert_eq!(classify_client_family("custom-node/0.1"), "other");
+        assert_eq!(classify_client_family("   "), "unknown");
+    }
+
+    #[test]
+    fn builds_attempt_record_with_error_diagnostic_fields() {
+        let error = ProtocolError::new(
+            ProtocolErrorKind::PeerClosed,
+            anyhow::anyhow!("remote peer disconnected during eth/69 Status: too_many_peers (0x04)"),
+        )
+        .with_stage("ETH_STATUS")
+        .with_peer_client_id("reth/v1.1.5/x86_64".to_owned())
+        .with_disconnect_reason(DisconnectReason::TooManyPeers);
+
+        let record = build_attempt_record(
+            1,
+            1000,
+            Duration::from_millis(250),
+            "127.0.0.1:30303",
+            "aa",
+            SessionOutcome::HandshakeFailed,
+            None,
+            &AttemptCounters::default(),
+            Some(&error),
+        );
+
+        assert_eq!(record.client_family, "reth");
+        assert_eq!(record.client_id.as_deref(), Some("reth/v1.1.5/x86_64"));
+        assert_eq!(record.failure_stage.as_deref(), Some("ETH_STATUS"));
+        assert_eq!(record.disconnect_reason.as_deref(), Some("too_many_peers"));
+        assert_eq!(record.disconnect_code, Some(0x04));
+        assert_eq!(record.duration_ms, 250);
     }
 
     #[test]
