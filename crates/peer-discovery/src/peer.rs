@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Peer {
     pub id: String,
     pub ip: IpAddr,
@@ -46,5 +46,64 @@ impl Peer {
             tcp_port,
             udp_port,
         })
+    }
+
+    pub fn connection_target(&self) -> Result<(SocketAddr, [u8; 64]), String> {
+        if self.tcp_port == 0 {
+            return Err("Invalid TCP port".to_string());
+        }
+
+        let endpoint = SocketAddr::new(self.ip, self.tcp_port);
+
+        let node_id: [u8; 64] = hex::decode(&self.id)
+            .map_err(|error| format!("Invalid node ID: {error}"))?
+            .try_into()
+            .map_err(|id: Vec<u8>| format!("Expected 64 bytes, got {}", id.len()))?;
+
+        Ok((endpoint, node_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_peer_to_connection_target() {
+        let peer = Peer {
+            id: "ab".repeat(64),
+            ip: "192.0.2.10".parse().unwrap(),
+            tcp_port: 30303,
+            udp_port: 30304,
+        };
+
+        let (endpoint, node_id) = peer.connection_target().unwrap();
+
+        assert_eq!(endpoint.to_string(), "192.0.2.10:30303");
+        assert_eq!(node_id, [0xab; 64]);
+    }
+
+    #[test]
+    fn rejects_invalid_node_id() {
+        let peer = Peer {
+            id: "invalid".to_string(),
+            ip: "192.0.2.10".parse().unwrap(),
+            tcp_port: 30303,
+            udp_port: 30303,
+        };
+
+        assert!(peer.connection_target().is_err());
+    }
+
+    #[test]
+    fn rejects_zero_tcp_port() {
+        let peer = Peer {
+            id: "ab".repeat(64),
+            ip: "192.0.2.10".parse().unwrap(),
+            tcp_port: 0,
+            udp_port: 30303,
+        };
+
+        assert!(peer.connection_target().is_err());
     }
 }

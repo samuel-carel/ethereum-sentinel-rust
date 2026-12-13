@@ -1,10 +1,13 @@
 use crate::peer::Peer;
 use crate::registry::PeerRegistry;
+use crate::selection::select_candidates;
 use reth_discv4::DiscoveryUpdate;
 use reth_discv4::{Discv4, Discv4Config, NodeRecord};
 use secp256k1::{SecretKey, rand};
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::time::timeout;
 use tokio_stream::StreamExt;
 
 pub async fn start_discovery(peers: &[Peer]) -> io::Result<Discv4> {
@@ -94,4 +97,33 @@ fn handle_update(update: DiscoveryUpdate, bootnodes: &[Peer], registry: &mut Pee
 
         _ => {}
     }
+}
+
+/// Discovers peers for a limited duration and returns selected candidates.
+pub async fn discover_candidates(
+    bootnodes: &[Peer],
+    duration: Duration,
+    limit: usize,
+) -> io::Result<Vec<Peer>> {
+    let discovery = start_discovery(bootnodes).await?;
+    let mut registry = PeerRegistry::new();
+
+    let result = timeout(
+        duration,
+        observe_peers(&discovery, bootnodes, &mut registry),
+    )
+    .await;
+
+    discovery.terminate();
+
+    if let Ok(result) = result {
+        result?;
+    }
+
+    let candidates = select_candidates(&registry, limit)
+        .into_iter()
+        .cloned()
+        .collect();
+
+    Ok(candidates)
 }
