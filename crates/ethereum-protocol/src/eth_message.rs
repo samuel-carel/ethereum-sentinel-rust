@@ -13,6 +13,27 @@ pub struct Transaction {
     pub encoded: Vec<u8>,
 }
 
+/// EIP-4844 blob sidecar that accompanies a blob transaction in `PooledTransactions`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobSidecar {
+    pub blobs: Vec<Vec<u8>>,
+    pub commitments: Vec<[u8; 48]>,
+    pub proofs: Vec<[u8; 48]>,
+}
+
+impl Transaction {
+    /// Returns the blob sidecar if this is a network-wrapped blob transaction.
+    ///
+    /// KZG proof verification is not performed here; only structure, sizes and
+    /// commitment-to-versioned-hash consistency are checked.
+    pub fn blob_sidecar(&self) -> Result<Option<BlobSidecar>> {
+        if !is_wrapped_blob_transaction(&self.encoded) {
+            return Ok(None);
+        }
+        parse_wrapped_blob_transaction(&self.encoded).map(Some)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EthMessage {
     NewPooledTransactionHashes {
@@ -51,7 +72,7 @@ pub(crate) fn encode_message(message: &EthMessage) -> Result<Vec<u8>> {
             (8, stream.out().to_vec())
         }
         EthMessage::Transactions(transactions) => {
-            let payload = encode_transactions(transactions)?;
+            let payload = encode_transactions(transactions, validate_transaction)?;
             (2, payload)
         }
         EthMessage::GetPooledTransactions { request_id, hashes } => {
@@ -65,7 +86,7 @@ pub(crate) fn encode_message(message: &EthMessage) -> Result<Vec<u8>> {
             request_id,
             transactions,
         } => {
-            let encoded = encode_transactions(transactions)?;
+            let encoded = encode_transactions(transactions, validate_pooled_transaction)?;
             let mut stream = rlp::RlpStream::new_list(2);
             stream.append(request_id);
             stream.append_raw(&encoded, 1);
@@ -122,7 +143,10 @@ pub(crate) fn decode_message(frame: &[u8]) -> Result<EthMessage> {
     );
 
     match code {
-        2 => Ok(EthMessage::Transactions(decode_transactions(&root)?)),
+        2 => Ok(EthMessage::Transactions(decode_transactions(
+            &root,
+            validate_transaction,
+        )?)),
         8 => decode_announcement(&root),
         9 => decode_get_pooled_transactions(&root),
         10 => decode_pooled_transactions(&root),
@@ -167,21 +191,24 @@ fn decode_get_pooled_transactions(root: &rlp::Rlp<'_>) -> Result<EthMessage> {
 fn decode_pooled_transactions(root: &rlp::Rlp<'_>) -> Result<EthMessage> {
     ensure_list_len(root, 2, "PooledTransactions")?;
     let request_id: u64 = root.val_at(0)?;
-    let transactions = decode_transactions(&root.at(1)?)?;
+    let transactions = decode_transactions(&root.at(1)?, validate_pooled_transaction)?;
     Ok(EthMessage::PooledTransactions {
         request_id,
         transactions,
     })
 }
 
-fn encode_transactions(transactions: &[Transaction]) -> Result<Vec<u8>> {
+fn encode_transactions(
+    transactions: &[Transaction],
+    validate: fn(&[u8]) -> Result<()>,
+) -> Result<Vec<u8>> {
     anyhow::ensure!(
         transactions.len() <= ETH69_MAX_TRANSACTIONS,
         "transaction count exceeds {ETH69_MAX_TRANSACTIONS}"
     );
     let mut stream = rlp::RlpStream::new_list(transactions.len());
     for transaction in transactions {
-        validate_transaction(&transaction.encoded)?;
+        validate(&transaction.encoded)?;
         if transaction.encoded[0] >= 0xc0 {
             stream.append_raw(&transaction.encoded, 1);
         } else {
@@ -197,7 +224,10 @@ fn encode_transactions(transactions: &[Transaction]) -> Result<Vec<u8>> {
     Ok(encoded)
 }
 
-fn decode_transactions(root: &rlp::Rlp<'_>) -> Result<Vec<Transaction>> {
+fn decode_transactions(
+    root: &rlp::Rlp<'_>,
+    validate: fn(&[u8]) -> Result<()>,
+) -> Result<Vec<Transaction>> {
     anyhow::ensure!(root.is_list(), "transaction payload is not an RLP list");
     let count = root.item_count()?;
     anyhow::ensure!(
@@ -214,8 +244,7 @@ fn decode_transactions(root: &rlp::Rlp<'_>) -> Result<Vec<Transaction>> {
             item.as_val::<Vec<u8>>()
                 .with_context(|| format!("decoding typed transaction at index {index}"))?
         };
-        validate_transaction(&encoded)
-            .with_context(|| format!("validating transaction at index {index}"))?;
+        validate(&encoded).with_context(|| format!("validating transaction at index {index}"))?;
         total_size = total_size.saturating_add(encoded.len());
         anyhow::ensure!(
             total_size <= ETH69_MAX_MESSAGE_SIZE,
@@ -225,6 +254,93 @@ fn decode_transactions(root: &rlp::Rlp<'_>) -> Result<Vec<Transaction>> {
         transactions.push(Transaction { encoded });
     }
     Ok(transactions)
+}
+
+const BLOB_TX_TYPE: u8 = 3;
+/// 4096 field elements of 32 bytes each (EIP-4844).
+const BLOB_BYTES: usize = 131_072;
+const KZG_BYTES: usize = 48;
+
+/// Inside `PooledTransactions`, blob transactions are sent as
+/// `0x03 || rlp([tx_payload_body, blobs, commitments, proofs])` (EIP-4844 networking).
+/// The canonical 14-field form is only valid in `Transactions` announcements.
+fn validate_pooled_transaction(encoded: &[u8]) -> Result<()> {
+    if encoded.first() == Some(&BLOB_TX_TYPE) {
+        return parse_wrapped_blob_transaction(encoded).map(|_| ());
+    }
+    validate_transaction(encoded)
+}
+
+fn is_wrapped_blob_transaction(encoded: &[u8]) -> bool {
+    encoded.first() == Some(&BLOB_TX_TYPE)
+        && rlp::Rlp::new(&encoded[1..])
+            .item_count()
+            .is_ok_and(|count| count == 4)
+}
+
+fn parse_wrapped_blob_transaction(encoded: &[u8]) -> Result<BlobSidecar> {
+    let wrapper = rlp::Rlp::new(&encoded[1..]);
+    anyhow::ensure!(
+        wrapper.is_list() && wrapper.item_count()? == 4,
+        "pooled blob transaction must be [body, blobs, commitments, proofs]"
+    );
+    anyhow::ensure!(
+        wrapper.payload_info()?.total() == encoded.len() - 1,
+        "trailing bytes after pooled blob transaction"
+    );
+    let body = wrapper.at(0)?;
+    anyhow::ensure!(body.is_list(), "blob transaction body is not an RLP list");
+    validate_typed_fields(BLOB_TX_TYPE, &body)?;
+
+    let versioned_hashes = body.at(10)?;
+    let count = versioned_hashes.item_count()?;
+    let blobs = wrapper.at(1)?;
+    let commitments = wrapper.at(2)?;
+    let proofs = wrapper.at(3)?;
+    for (name, list) in [
+        ("blobs", &blobs),
+        ("commitments", &commitments),
+        ("proofs", &proofs),
+    ] {
+        anyhow::ensure!(list.is_list(), "pooled blob {name} is not an RLP list");
+        anyhow::ensure!(
+            list.item_count()? == count,
+            "pooled blob {name} count must match the versioned hashes"
+        );
+    }
+
+    let mut sidecar = BlobSidecar {
+        blobs: Vec::with_capacity(count),
+        commitments: Vec::with_capacity(count),
+        proofs: Vec::with_capacity(count),
+    };
+    for index in 0..count {
+        let blob = blobs.at(index)?.data()?;
+        anyhow::ensure!(
+            blob.len() == BLOB_BYTES,
+            "blob {index} must be {BLOB_BYTES} bytes"
+        );
+        let commitment = <[u8; KZG_BYTES]>::try_from(commitments.at(index)?.data()?)
+            .map_err(|_| anyhow::anyhow!("commitment {index} must be {KZG_BYTES} bytes"))?;
+        let proof = <[u8; KZG_BYTES]>::try_from(proofs.at(index)?.data()?)
+            .map_err(|_| anyhow::anyhow!("proof {index} must be {KZG_BYTES} bytes"))?;
+        let expected_hash = kzg_versioned_hash(&commitment);
+        anyhow::ensure!(
+            versioned_hashes.at(index)?.data()? == expected_hash.as_slice(),
+            "commitment {index} does not match its versioned hash"
+        );
+        sidecar.blobs.push(blob.to_vec());
+        sidecar.commitments.push(commitment);
+        sidecar.proofs.push(proof);
+    }
+    Ok(sidecar)
+}
+
+fn kzg_versioned_hash(commitment: &[u8; KZG_BYTES]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash: [u8; 32] = Sha256::digest(commitment).into();
+    hash[0] = 0x01;
+    hash
 }
 
 fn validate_transaction(encoded: &[u8]) -> Result<()> {
@@ -628,6 +744,104 @@ mod tests {
         ]);
         let frame = encode_message(&message).unwrap();
         assert_eq!(decode_message(&frame).unwrap(), message);
+    }
+
+    fn blob_body(versioned_hash: [u8; 32]) -> Vec<u8> {
+        let mut payload = rlp::RlpStream::new_list(14);
+        for index in 0..14 {
+            match index {
+                5 => {
+                    payload.append(&[0x11u8; 20].as_slice());
+                }
+                7 => {
+                    payload.append(&[0x12u8; 2].as_slice());
+                }
+                8 => {
+                    payload.begin_list(0);
+                }
+                10 => {
+                    payload.begin_list(1);
+                    payload.append(&versioned_hash.as_slice());
+                }
+                _ => {
+                    payload.append(&0u8);
+                }
+            }
+        }
+        payload.out().to_vec()
+    }
+
+    fn wrapped_blob_transaction(
+        versioned_hash: [u8; 32],
+        blob: Vec<u8>,
+        commitment: [u8; 48],
+    ) -> Transaction {
+        let mut wrapper = rlp::RlpStream::new_list(4);
+        wrapper.append_raw(&blob_body(versioned_hash), 1);
+        wrapper.begin_list(1).append(&blob.as_slice());
+        wrapper.begin_list(1).append(&commitment.as_slice());
+        wrapper.begin_list(1).append(&[0x55u8; 48].as_slice());
+        let mut encoded = vec![3];
+        encoded.extend_from_slice(&wrapper.out());
+        Transaction { encoded }
+    }
+
+    fn valid_blob_transaction() -> (Transaction, BlobSidecar) {
+        let commitment = [0x33u8; 48];
+        let blob = vec![0x44u8; BLOB_BYTES];
+        let transaction =
+            wrapped_blob_transaction(kzg_versioned_hash(&commitment), blob.clone(), commitment);
+        let sidecar = BlobSidecar {
+            blobs: vec![blob],
+            commitments: vec![commitment],
+            proofs: vec![[0x55u8; 48]],
+        };
+        (transaction, sidecar)
+    }
+
+    #[test]
+    fn pooled_blob_transaction_round_trips_with_its_sidecar() {
+        let (transaction, sidecar) = valid_blob_transaction();
+        let message = EthMessage::PooledTransactions {
+            request_id: 7,
+            transactions: vec![transaction.clone()],
+        };
+        let frame = encode_message(&message).unwrap();
+        assert_eq!(decode_message(&frame).unwrap(), message);
+        assert_eq!(transaction.blob_sidecar().unwrap(), Some(sidecar));
+    }
+
+    #[test]
+    fn wrapped_blob_transaction_is_rejected_in_transaction_broadcast() {
+        let (transaction, _) = valid_blob_transaction();
+        assert!(encode_message(&EthMessage::Transactions(vec![transaction])).is_err());
+    }
+
+    #[test]
+    fn canonical_blob_transaction_without_sidecar_is_rejected_in_pooled_response() {
+        let message = EthMessage::PooledTransactions {
+            request_id: 1,
+            transactions: vec![typed_transaction(3, 14)],
+        };
+        assert!(encode_message(&message).is_err());
+    }
+
+    #[test]
+    fn pooled_blob_rejects_commitment_that_does_not_match_versioned_hash() {
+        let transaction =
+            wrapped_blob_transaction([0x22; 32], vec![0x44u8; BLOB_BYTES], [0x33u8; 48]);
+        assert!(transaction.blob_sidecar().is_err());
+    }
+
+    #[test]
+    fn pooled_blob_rejects_blob_with_wrong_size() {
+        let commitment = [0x33u8; 48];
+        let transaction = wrapped_blob_transaction(
+            kzg_versioned_hash(&commitment),
+            vec![0x44u8; BLOB_BYTES - 1],
+            commitment,
+        );
+        assert!(transaction.blob_sidecar().is_err());
     }
 
     #[test]
