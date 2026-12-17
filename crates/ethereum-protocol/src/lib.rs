@@ -16,7 +16,10 @@ pub use eth_message::{
     ETH69_MAX_MESSAGE_SIZE, ETH69_MAX_TRANSACTION_HASHES, ETH69_MAX_TRANSACTIONS, EthMessage,
     Transaction,
 };
-pub use eth_status::{ETH_PROTOCOL_VERSION, EthStatus, ForkId};
+pub use eth_status::{
+    ETH_PROTOCOL_VERSION, ETH68_PROTOCOL_VERSION, EthStatus, ForkId, decode_eth68_status_message,
+    encode_eth68_status_message,
+};
 pub use session::{
     SessionAttemptRecord, SessionConfig, SessionManager, SessionOutcome, SessionStats,
     build_peer_response, classify_client_family, is_retryable_error,

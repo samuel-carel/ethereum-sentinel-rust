@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 
 pub const ETH_STATUS_MESSAGE_CODE: u8 = 0x10;
 pub const ETH_PROTOCOL_VERSION: u32 = 69;
+pub const ETH68_PROTOCOL_VERSION: u32 = 68;
 const MAX_STATUS_MESSAGE_SIZE: usize = 1024;
 use crate::snappy;
 
@@ -87,6 +88,68 @@ impl EthStatus {
         })
     }
 
+    /// Encodes the eth/68 layout `[version, networkid, td, head_hash, genesis, forkid]`.
+    /// eth/68 carries no block range, so `earliest_block` and `latest_block` are not encoded.
+    pub fn encode_eth68_rlp(&self, total_difficulty: &[u8]) -> Result<Vec<u8>> {
+        anyhow::ensure!(
+            self.protocol_version == ETH68_PROTOCOL_VERSION,
+            "eth/68 Status requires protocol version 68, got {}",
+            self.protocol_version
+        );
+        ensure_canonical_total_difficulty(total_difficulty)?;
+        let mut stream = rlp::RlpStream::new_list(6);
+        stream.append(&self.protocol_version);
+        stream.append(&self.network_id);
+        stream.append(&total_difficulty);
+        stream.append(&self.latest_block_hash.as_slice());
+        stream.append(&self.genesis_hash.as_slice());
+        stream.begin_list(2);
+        stream.append(&self.fork_id.hash.as_slice());
+        stream.append(&self.fork_id.next);
+        Ok(stream.out().to_vec())
+    }
+
+    /// Decodes an eth/68 Status. Returns the status and the remote total difficulty bytes.
+    /// `earliest_block` and `latest_block` are not part of eth/68 and are set to 0.
+    pub fn decode_eth68_rlp(encoded: &[u8]) -> Result<(Self, Vec<u8>)> {
+        let status = rlp::Rlp::new(encoded);
+        anyhow::ensure!(status.is_list(), "eth/68 Status is not an RLP list");
+        anyhow::ensure!(
+            status.item_count()? == 6,
+            "eth/68 Status must contain exactly 6 fields"
+        );
+        anyhow::ensure!(
+            status.payload_info()?.total() == encoded.len(),
+            "trailing bytes after eth/68 Status RLP"
+        );
+        let protocol_version: u32 = status.val_at(0)?;
+        anyhow::ensure!(
+            protocol_version == ETH68_PROTOCOL_VERSION,
+            "expected eth/68 Status, got protocol version {protocol_version}"
+        );
+        let total_difficulty: Vec<u8> = status.val_at(2)?;
+        ensure_canonical_total_difficulty(&total_difficulty)?;
+
+        let fork = status.at(5)?;
+        anyhow::ensure!(
+            fork.is_list() && fork.item_count()? == 2,
+            "eth/68 fork ID must contain exactly 2 fields"
+        );
+        let decoded = Self {
+            protocol_version,
+            network_id: status.val_at(1)?,
+            genesis_hash: decode_fixed::<32>(&status, 4, "genesis hash")?,
+            fork_id: ForkId {
+                hash: decode_fixed::<4>(&fork, 0, "fork hash")?,
+                next: fork.val_at(1)?,
+            },
+            earliest_block: 0,
+            latest_block: 0,
+            latest_block_hash: decode_fixed::<32>(&status, 3, "head hash")?,
+        };
+        Ok((decoded, total_difficulty))
+    }
+
     pub fn validate_against(&self, expected: &Self, local_head: u64) -> Result<()> {
         anyhow::ensure!(
             self.protocol_version == expected.protocol_version,
@@ -132,36 +195,66 @@ impl EthStatus {
 }
 
 pub fn encode_status_message(status: &EthStatus) -> Result<Vec<u8>> {
-    let compressed = snappy::compress(&status.encode_rlp(), MAX_STATUS_MESSAGE_SIZE)
-        .context("Snappy-compressing eth/69 Status")?;
+    compress_status_message(&status.encode_rlp(), "eth/69")
+}
+
+pub fn decode_status_message(message: &[u8]) -> Result<EthStatus> {
+    EthStatus::decode_rlp(&decompress_status_message(message, "eth/69")?)
+}
+
+/// Builds a message-ID-prefixed, Snappy-compressed eth/68 Status.
+pub fn encode_eth68_status_message(status: &EthStatus, total_difficulty: &[u8]) -> Result<Vec<u8>> {
+    compress_status_message(&status.encode_eth68_rlp(total_difficulty)?, "eth/68")
+}
+
+/// Decodes an eth/68 Status message into the status and remote total difficulty bytes.
+pub fn decode_eth68_status_message(message: &[u8]) -> Result<(EthStatus, Vec<u8>)> {
+    EthStatus::decode_eth68_rlp(&decompress_status_message(message, "eth/68")?)
+}
+
+fn compress_status_message(encoded: &[u8], label: &str) -> Result<Vec<u8>> {
+    let compressed = snappy::compress(encoded, MAX_STATUS_MESSAGE_SIZE)
+        .with_context(|| format!("Snappy-compressing {label} Status"))?;
     let mut message = Vec::with_capacity(1 + compressed.len());
     message.push(ETH_STATUS_MESSAGE_CODE);
     message.extend_from_slice(&compressed);
     Ok(message)
 }
 
-pub fn decode_status_message(message: &[u8]) -> Result<EthStatus> {
+fn decompress_status_message(message: &[u8], label: &str) -> Result<Vec<u8>> {
     anyhow::ensure!(
         message.first() == Some(&ETH_STATUS_MESSAGE_CODE),
-        "expected eth/69 Status message code 0x10"
+        "expected {label} Status message code 0x10"
     );
     anyhow::ensure!(
         message.len() <= MAX_STATUS_MESSAGE_SIZE,
-        "compressed eth/69 Status exceeds {MAX_STATUS_MESSAGE_SIZE} bytes"
+        "compressed {label} Status exceeds {MAX_STATUS_MESSAGE_SIZE} bytes"
     );
-    let compressed_status = &message[1..];
-    let decoded = snappy::decompress(compressed_status, MAX_STATUS_MESSAGE_SIZE)
-        .context("Snappy-decompressing eth/69 Status")?;
-    EthStatus::decode_rlp(&decoded)
+    snappy::decompress(&message[1..], MAX_STATUS_MESSAGE_SIZE)
+        .with_context(|| format!("Snappy-decompressing {label} Status"))
+}
+
+/// Total difficulty is a big-endian integer: at most 256 bits, no leading zero bytes.
+/// Zero is the empty byte string.
+fn ensure_canonical_total_difficulty(total_difficulty: &[u8]) -> Result<()> {
+    anyhow::ensure!(
+        total_difficulty.len() <= 32,
+        "total difficulty exceeds 256 bits"
+    );
+    anyhow::ensure!(
+        total_difficulty.first() != Some(&0),
+        "total difficulty is not canonically encoded"
+    );
+    Ok(())
 }
 
 fn decode_fixed<const N: usize>(list: &rlp::Rlp<'_>, index: usize, field: &str) -> Result<[u8; N]> {
     let bytes: Vec<u8> = list
         .val_at(index)
-        .with_context(|| format!("decoding eth/69 {field}"))?;
+        .with_context(|| format!("decoding Status {field}"))?;
     bytes
         .try_into()
-        .map_err(|bytes: Vec<u8>| anyhow::anyhow!("invalid eth/69 {field} length: {}", bytes.len()))
+        .map_err(|bytes: Vec<u8>| anyhow::anyhow!("invalid Status {field} length: {}", bytes.len()))
 }
 
 #[cfg(test)]
@@ -287,5 +380,85 @@ mod tests {
         let status = example_status();
         assert_eq!(status.fork_id.hash, [0x6f, 0xa9, 0xbd, 0x65]);
         assert_eq!(status.fork_id.next, 0);
+    }
+
+    fn eth68_example_status() -> EthStatus {
+        EthStatus {
+            protocol_version: ETH68_PROTOCOL_VERSION,
+            ..example_status()
+        }
+    }
+
+    #[test]
+    fn eth68_status_rlp_has_eth68_field_order_and_round_trips() {
+        let status = eth68_example_status();
+        let total_difficulty = [0x01, 0x00];
+        let encoded = status.encode_eth68_rlp(&total_difficulty).unwrap();
+        let rlp = rlp::Rlp::new(&encoded);
+
+        assert!(rlp.is_list());
+        assert_eq!(rlp.item_count().unwrap(), 6);
+        assert_eq!(rlp.val_at::<u32>(0).unwrap(), 68);
+        assert_eq!(rlp.val_at::<u64>(1).unwrap(), 1337);
+        assert_eq!(rlp.val_at::<Vec<u8>>(2).unwrap(), total_difficulty);
+        assert_eq!(rlp.val_at::<Vec<u8>>(3).unwrap(), LOCAL_GENESIS);
+        assert_eq!(rlp.val_at::<Vec<u8>>(4).unwrap(), LOCAL_GENESIS);
+        assert_eq!(
+            rlp.at(5).unwrap().val_at::<Vec<u8>>(0).unwrap(),
+            [0x6f, 0xa9, 0xbd, 0x65]
+        );
+
+        let (decoded, decoded_td) = EthStatus::decode_eth68_rlp(&encoded).unwrap();
+        assert_eq!(decoded_td, total_difficulty);
+        assert_eq!(decoded.protocol_version, 68);
+        assert_eq!(decoded.network_id, status.network_id);
+        assert_eq!(decoded.genesis_hash, status.genesis_hash);
+        assert_eq!(decoded.fork_id, status.fork_id);
+        assert_eq!(decoded.latest_block_hash, status.latest_block_hash);
+    }
+
+    #[test]
+    fn eth68_status_message_round_trips_with_zero_total_difficulty() {
+        let status = eth68_example_status();
+        let message = encode_eth68_status_message(&status, &[]).unwrap();
+        assert_eq!(message[0], ETH_STATUS_MESSAGE_CODE);
+
+        let (decoded, total_difficulty) = decode_eth68_status_message(&message).unwrap();
+        assert!(total_difficulty.is_empty());
+        assert_eq!(decoded.fork_id, status.fork_id);
+    }
+
+    #[test]
+    fn eth68_rejects_non_canonical_or_oversized_total_difficulty() {
+        let status = eth68_example_status();
+        assert!(status.encode_eth68_rlp(&[0x00, 0x01]).is_err());
+        assert!(status.encode_eth68_rlp(&[0x01; 33]).is_err());
+        assert!(status.encode_eth68_rlp(&[0xff; 32]).is_ok());
+
+        let mut stream = rlp::RlpStream::new_list(6);
+        stream.append(&68u32);
+        stream.append(&1337u64);
+        stream.append(&[0x00u8, 0x01].as_slice());
+        stream.append(&LOCAL_GENESIS.as_slice());
+        stream.append(&LOCAL_GENESIS.as_slice());
+        stream.begin_list(2);
+        stream.append(&status.fork_id.hash.as_slice());
+        stream.append(&status.fork_id.next);
+        assert!(EthStatus::decode_eth68_rlp(&stream.out()).is_err());
+    }
+
+    #[test]
+    fn eth68_and_eth69_status_layouts_are_not_interchangeable() {
+        let status = eth68_example_status();
+        let eth68 = status.encode_eth68_rlp(&[]).unwrap();
+        assert!(EthStatus::decode_rlp(&eth68).is_err());
+
+        let eth69 = example_status().encode_rlp();
+        assert!(EthStatus::decode_eth68_rlp(&eth69).is_err());
+
+        let mut eth69_message = encode_status_message(&example_status()).unwrap();
+        assert!(decode_eth68_status_message(&eth69_message).is_err());
+        eth69_message[0] = 0x11;
+        assert!(decode_status_message(&eth69_message).is_err());
     }
 }
