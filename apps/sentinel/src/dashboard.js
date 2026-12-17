@@ -6,6 +6,12 @@ const connection = document.querySelector("#connection");
     let peerPage = 0;
     let historyPoints = [];
     let activityEvents = [];
+    let historyRequest;
+    let activityRequest;
+    let activityUpdatedAt;
+    let chartPoints = [];
+    let selectedChartTimestamp = null;
+    let historyError = "";
     const headers = () => token ? { Authorization: `Bearer ${token}` } : {};
     const checkResponse = (response, requestToken) => {
       if (!response.ok) {
@@ -15,69 +21,214 @@ const connection = document.querySelector("#connection");
     };
     const renderHistory = () => {
       const metric = document.querySelector("#history-metric").value;
+      const range = Number(document.querySelector("#history-range").value);
       const canvas = document.querySelector("#history-chart");
       const context = canvas.getContext("2d");
+      const left = 80, right = canvas.width - 22, top = 18, bottom = canvas.height - 42;
+      const unit = { connected_peers: "peers", message_rate: "messages/s", drop_rate: "drops/s", cpu_percent: "%", resident_memory_bytes: "MiB" }[metric];
       context.clearRect(0, 0, canvas.width, canvas.height);
-      const values = historyPoints.map((point, index) => {
-        if (metric !== "message_rate" && metric !== "drop_rate") return point[metric];
-        if (!index) return null;
-        const key = metric === "message_rate" ? "eth_messages_received" : "relay_queue_drops";
-        const previous = historyPoints[index - 1];
-        const elapsed = point.timestamp - previous.timestamp;
-        return point[key] == null || previous[key] == null || elapsed <= 0 || point[key] < previous[key] ? null : (point[key] - previous[key]) / elapsed;
+      const latest = historyPoints.at(-1)?.timestamp;
+      const start = latest - range;
+      const points = historyPoints.map((point, index) => {
+        let value = point[metric];
+        if (metric === "message_rate" || metric === "drop_rate") {
+          const previous = historyPoints[index - 1];
+          const key = metric === "message_rate" ? "eth_messages_received" : "relay_queue_drops";
+          const elapsed = previous ? point.timestamp - previous.timestamp : 0;
+          value = !previous || point[key] == null || previous[key] == null || elapsed <= 0 || point[key] < previous[key]
+            ? null : (point[key] - previous[key]) / elapsed;
+        } else if (metric === "resident_memory_bytes" && value != null) {
+          value /= 1048576;
+        }
+        return { timestamp: point.timestamp, value };
       });
-      const available = values.filter(value => value != null && Number.isFinite(value));
+      const visible = points.filter(point => Number.isFinite(point.timestamp) && point.timestamp >= start && point.timestamp <= latest);
+      const available = visible.filter(point => point.value != null && Number.isFinite(point.value));
       const caption = document.querySelector("#history-caption");
-      if (!available.length) { caption.textContent = "Not enough data for this metric."; return; }
-      const max = Math.max(...available, 1);
+      const pointInfo = document.querySelector("#history-point");
+      chartPoints = [];
+      if (!available.length) {
+        caption.textContent = `Not enough data for this metric.${historyError}`;
+        pointInfo.textContent = "No sample available.";
+        selectedChartTimestamp = null;
+        return;
+      }
+      const max = Math.max(...available.map(point => point.value), 0);
+      const roughStep = (max || 1) / 4;
+      const magnitude = 10 ** Math.floor(Math.log10(roughStep));
+      const fraction = roughStep / magnitude;
+      let step = (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10) * magnitude;
+      if (metric === "connected_peers") step = Math.max(1, step);
+      const yMax = step * 4;
+      const precision = Math.min(20, Math.max(2, -Math.floor(Math.log10(step))));
+      const formatter = new Intl.NumberFormat("en-US", { maximumFractionDigits: precision });
+      const valueText = value => formatter.format(value);
+      context.font = "13px system-ui, sans-serif";
+      context.fillStyle = "#b8c8d8";
+      context.strokeStyle = "#39495a";
+      context.textAlign = "right";
+      context.textBaseline = "middle";
+      for (let tick = 0; tick <= 4; tick++) {
+        const y = bottom - tick * (bottom - top) / 4;
+        context.beginPath();
+        context.moveTo(left, y);
+        context.lineTo(right, y);
+        context.stroke();
+        context.fillText(valueText(step * tick), left - 8, y);
+      }
+      context.textAlign = "left";
+      context.textBaseline = "top";
+      context.fillText(unit, left, 1);
+      for (let tick = 0; tick <= 4; tick++) {
+        const x = left + tick * (right - left) / 4;
+        const time = new Date((start + tick * range / 4) * 1000).toISOString().slice(11, 19);
+        context.textAlign = tick === 0 ? "left" : tick === 4 ? "right" : "center";
+        context.fillText(time, x, bottom + 8);
+      }
+      context.textAlign = "right";
+      context.fillText("UTC", right, bottom + 25);
       context.strokeStyle = "#63d297";
-      context.lineWidth = 2;
+      context.lineWidth = 1.5;
       context.beginPath();
       let drawing = false;
-      values.forEach((value, index) => {
-        if (value == null || !Number.isFinite(value)) { drawing = false; return; }
-        const x = index * canvas.width / Math.max(values.length - 1, 1);
-        const y = canvas.height - value / max * (canvas.height - 4);
+      visible.forEach((point, index) => {
+        if (point.value == null || !Number.isFinite(point.value)) { drawing = false; return; }
+        const x = left + (point.timestamp - start) / range * (right - left);
+        const y = bottom - point.value / yMax * (bottom - top);
         if (drawing) context.lineTo(x, y); else context.moveTo(x, y);
+        const next = visible[index + 1];
+        const isolated = !drawing && (!next || next.value == null || !Number.isFinite(next.value));
         drawing = true;
+        chartPoints.push({ ...point, x, y, isolated });
       });
       context.stroke();
-      caption.textContent = `Latest: ${available.at(-1).toFixed(2)} · chart maximum: ${max.toFixed(2)} · ${historyPoints.length} samples`;
+      context.fillStyle = "#63d297";
+      for (const point of chartPoints.filter(point => point.isolated)) {
+        context.beginPath();
+        context.arc(point.x, point.y, 3, 0, 2 * Math.PI);
+        context.fill();
+      }
+      const selectedChartIndex = chartPoints.findIndex(point => point.timestamp === selectedChartTimestamp);
+      if (selectedChartIndex >= 0) {
+        const point = chartPoints[selectedChartIndex];
+        context.strokeStyle = "#b8c8d8";
+        context.setLineDash([4, 4]);
+        context.beginPath();
+        context.moveTo(point.x, top);
+        context.lineTo(point.x, bottom);
+        context.stroke();
+        context.setLineDash([]);
+        context.fillStyle = "#63d297";
+        context.beginPath();
+        context.arc(point.x, point.y, 4, 0, 2 * Math.PI);
+        context.fill();
+        pointInfo.textContent = `${formatTimestamp(point.timestamp)} · ${valueText(point.value)} ${unit}`;
+      } else {
+        selectedChartTimestamp = null;
+        pointInfo.textContent = "Hover, tap or use arrow keys to inspect a sample.";
+      }
+      caption.textContent = `Latest available: ${valueText(available.at(-1).value)} ${unit} · ${available.length} sample${available.length === 1 ? "" : "s"} · times in UTC${historyError}`;
     };
     const refreshHistory = async () => {
-      if (authBlocked) return;
+      if (authBlocked || historyRequest) return;
+      const requestToken = token;
+      const controller = new AbortController();
+      historyRequest = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
       try {
-        const requestToken = token;
-        const response = await fetch("/api/v1/history", { headers: headers(), cache: "no-store" });
+        const response = await fetch("/api/v1/history", { headers: headers(), cache: "no-store", signal: controller.signal });
         checkResponse(response, requestToken);
-        historyPoints = await response.json();
+        const points = await response.json();
+        if (requestToken !== token) return;
+        historyPoints = points;
+        historyError = "";
         renderHistory();
       } catch (error) {
-        document.querySelector("#history-caption").textContent = `History unavailable: ${error}`;
+        if (requestToken === token) {
+          const reason = controller.signal.aborted ? "request timed out" : String(error);
+          historyError = ` · Update failed: ${reason}. ${authBlocked ? "Check authentication and retry." : "Retrying automatically."}`;
+          renderHistory();
+        }
+      } finally {
+        clearTimeout(timeout);
+        historyRequest = null;
+        if (requestToken !== token) refreshHistory();
       }
     };
-    document.querySelector("#history-metric").addEventListener("change", renderHistory);
+    for (const selector of ["#history-metric", "#history-range"]) {
+      document.querySelector(selector).addEventListener("change", () => { selectedChartTimestamp = null; renderHistory(); });
+    }
+    const historyChart = document.querySelector("#history-chart");
+    const selectChartPoint = event => {
+      if (!chartPoints.length) return;
+      const rect = historyChart.getBoundingClientRect();
+      const x = (event.clientX - rect.left) * historyChart.width / rect.width;
+      if (x < 80 || x > historyChart.width - 22) return;
+      let nearest = 0;
+      for (let i = 1; i < chartPoints.length; i++) {
+        if (Math.abs(chartPoints[i].x - x) < Math.abs(chartPoints[nearest].x - x)) nearest = i;
+      }
+      selectedChartTimestamp = chartPoints[nearest].timestamp;
+      renderHistory();
+    };
+    historyChart.addEventListener("pointermove", selectChartPoint);
+    historyChart.addEventListener("pointerdown", selectChartPoint);
+    historyChart.addEventListener("pointerleave", event => {
+      if (event.pointerType !== "touch") { selectedChartTimestamp = null; renderHistory(); }
+    });
+    historyChart.addEventListener("keydown", event => {
+      if (!chartPoints.length || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      const direction = event.key === "ArrowRight" ? 1 : -1;
+      const index = chartPoints.findIndex(point => point.timestamp === selectedChartTimestamp);
+      const next = index < 0 ? (direction > 0 ? 0 : chartPoints.length - 1)
+        : Math.max(0, Math.min(chartPoints.length - 1, index + direction));
+      selectedChartTimestamp = chartPoints[next].timestamp;
+      renderHistory();
+    });
     setInterval(refreshHistory, 5000);
     const renderActivity = () => {
       const filter = document.querySelector("#activity-filter").value.toLowerCase();
       const list = document.querySelector("#activity-list");
       const entries = activityEvents.filter(entry => `${entry.category} ${entry.message}`.toLowerCase().includes(filter));
-      list.replaceChildren(...entries.map(entry => {
+      const items = entries.map(entry => {
         const item = document.createElement("li");
         item.textContent = `${formatTimestamp(entry.timestamp)} [${entry.category}] ${entry.message}`;
         return item;
-      }));
+      });
+      if (!items.length) {
+        const item = document.createElement("li");
+        item.textContent = filter ? "No matching activity." : "No activity yet.";
+        items.push(item);
+      }
+      list.replaceChildren(...items);
     };
     const refreshActivity = async () => {
-      if (authBlocked) return;
+      if (authBlocked || activityRequest) return;
+      const requestToken = token;
+      const controller = new AbortController();
+      activityRequest = controller;
+      const timeout = setTimeout(() => controller.abort(), 10000);
       try {
-        const requestToken = token;
-        const response = await fetch("/api/v1/activity", { headers: headers(), cache: "no-store" });
+        const response = await fetch("/api/v1/activity-events", { headers: headers(), cache: "no-store", signal: controller.signal });
         checkResponse(response, requestToken);
-        activityEvents = await response.json();
+        const entries = await response.json();
+        if (requestToken !== token) return;
+        activityEvents = entries;
+        activityUpdatedAt = new Date();
         renderActivity();
+        document.querySelector("#activity-status").textContent = `Updated ${activityUpdatedAt.toLocaleTimeString()}`;
       } catch (error) {
-        document.querySelector("#activity-list").textContent = `Activity unavailable: ${error}`;
+        if (requestToken === token) {
+          const reason = controller.signal.aborted ? "request timed out" : String(error);
+          const retry = authBlocked ? "Check authentication and retry." : "Retrying automatically.";
+          const previous = activityUpdatedAt ? ` Last successful update: ${activityUpdatedAt.toLocaleTimeString()}.` : "";
+          document.querySelector("#activity-status").textContent = `Activity unavailable: ${reason}. ${retry}${previous}`;
+        }
+      } finally {
+        clearTimeout(timeout);
+        activityRequest = null;
+        if (requestToken !== token) refreshActivity();
       }
     };
     document.querySelector("#activity-filter").addEventListener("input", renderActivity);
@@ -119,9 +270,11 @@ const connection = document.querySelector("#connection");
       document.querySelector(id).replaceChildren(table);
     };
 
-    const render = snapshot => {
+    const render = (snapshot, forcePeerUpdate = false) => {
       latestSnapshot = snapshot;
       const server = snapshot.server;
+      document.querySelector("#local-dev-warning").hidden = !server.local_dev;
+      document.querySelector("#authentication").hidden = !!server.local_dev;
       fillKeyValues("#server", [
         ["State", server.state || UNKNOWN, "Overall health of the Sentinel process as reported by the control plane.", `state ${server.state === "healthy" ? "healthy" : "unhealthy"}`],
         ["Version", server.version, "Sentinel build version."],
@@ -138,7 +291,7 @@ const connection = document.querySelector("#connection");
       fillKeyValues("#discovery", [
         ["State", discovery.state, "Current state of the peer discovery service."],
         ["Candidate events", discovery.verified_candidates.toLocaleString("en-US"), "Accepted discovery events, not distinct peers."],
-        ["Rejected candidates", discovery.rejected_candidates == null ? UNKNOWN : discovery.rejected_candidates.toLocaleString("en-US"), "Rejected discovery candidates, when available."],
+        ["ENR fork mismatches", discovery.rejected_candidates == null ? UNKNOWN : discovery.rejected_candidates.toLocaleString("en-US"), "Discovery events with a fork hash different from the configured hash, since discovery last started. Not a unique peer count."],
       ]);
       const tx = snapshot.transactions;
       const count = value => value == null ? UNKNOWN : value.toLocaleString("en-US");
@@ -168,12 +321,39 @@ const connection = document.querySelector("#connection");
       const sort = document.querySelector("#peer-sort").value;
       const peers = allPeers.filter(peer => [peer.endpoint, peer.state, peer.client_id, peer.node_id].some(value => (value || "").toLowerCase().includes(filter))).sort((a, b) => (a[sort] || "").localeCompare(b[sort] || ""));
       const container = document.querySelector("#peer-table");
-      if (container.contains(document.activeElement)) return;
       const pageCount = Math.max(1, Math.ceil(peers.length / 25));
       peerPage = Math.min(peerPage, pageCount - 1);
       document.querySelector("#peer-page").textContent = `Page ${peerPage + 1} of ${pageCount} · ${peers.length} matching`;
       document.querySelector("#peer-prev").disabled = peerPage === 0;
       document.querySelector("#peer-next").disabled = peerPage >= pageCount - 1;
+      const visiblePeers = peers.slice(peerPage * 25, (peerPage + 1) * 25);
+      const existingRows = [...container.querySelectorAll("tbody tr")];
+      const values = peer => [
+        peer.endpoint, peer.state, peer.client_id || UNKNOWN, peer.eth_version ? `eth/${peer.eth_version}` : UNKNOWN,
+        peer.last_activity_seconds_ago == null ? UNKNOWN : `${peer.last_activity_seconds_ago}s ago`,
+        peer.reconnect_attempts == null ? UNKNOWN : String(peer.reconnect_attempts),
+        peer.messages_received.toLocaleString("en-US"), shortId(peer.node_id),
+      ];
+      if (!forcePeerUpdate && existingRows.length && existingRows.length === visiblePeers.length &&
+          existingRows.every((row, index) => row.dataset.nodeId === visiblePeers[index].node_id && row.dataset.state === visiblePeers[index].state)) {
+        existingRows.forEach((row, index) => {
+          const peer = visiblePeers[index];
+          values(peer).forEach((value, cellIndex) => {
+            const cell = row.cells[cellIndex];
+            if (cell.textContent !== value) cell.textContent = value;
+            if (cellIndex === 2) {
+              const tip = peer.client_id ? "Client software announced by the peer." : "No Hello received yet, so the client is unknown.";
+              cell.dataset.tip = tip;
+              cell.setAttribute("aria-label", `${value}: ${tip}`);
+            }
+          });
+        });
+        renderPeerTooltip();
+        return;
+      }
+      if (!forcePeerUpdate && (container.matches(":hover") || container.contains(document.activeElement))) return;
+      hoveredPeerTip = undefined;
+      renderPeerTooltip();
       if (peers.length === 0) {
         container.textContent = "No matching connected or blocked peers.";
         return;
@@ -200,22 +380,25 @@ const connection = document.querySelector("#connection");
         headerRow.appendChild(header);
       });
       const body = table.createTBody();
-      peers.slice(peerPage * 25, (peerPage + 1) * 25).forEach(peer => {
+      visiblePeers.forEach(peer => {
         const row = body.insertRow();
+        row.dataset.nodeId = peer.node_id;
+        row.dataset.state = peer.state;
+        const peerValues = values(peer);
         const add = (text, className, tip) => {
           const cell = row.insertCell();
           cell.textContent = text;
           if (className) cell.className = className;
           if (tip) { cell.className = `${className || ""} tip`.trim(); cell.dataset.tip = tip; cell.tabIndex = 0; cell.setAttribute("aria-label", `${text}: ${tip}`); }
         };
-        add(peer.endpoint, "mono");
-        add(peer.state);
-        add(peer.client_id || UNKNOWN, "", peer.client_id ? "Client software announced by the peer." : "No Hello received yet, so the client is unknown.");
-        add(peer.eth_version ? `eth/${peer.eth_version}` : UNKNOWN);
-        add(peer.last_activity_seconds_ago == null ? UNKNOWN : `${peer.last_activity_seconds_ago}s ago`, "num");
-        add(peer.reconnect_attempts == null ? UNKNOWN : String(peer.reconnect_attempts), "num");
-        add(peer.messages_received.toLocaleString("en-US"), "num");
-        add(shortId(peer.node_id), "mono", peer.node_id);
+        add(peerValues[0], "mono");
+        add(peerValues[1]);
+        add(peerValues[2], "", peer.client_id ? "Client software announced by the peer." : "No Hello received yet, so the client is unknown.");
+        add(peerValues[3]);
+        add(peerValues[4], "num");
+        add(peerValues[5], "num");
+        add(peerValues[6], "num");
+        add(peerValues[7], "mono", peer.node_id);
         const actions = row.insertCell();
         const actionNames = peer.state === "blocked" ? ["reconnect", "unban"] : ["disconnect", "reconnect", "ban"];
         actionNames.forEach(action => {
@@ -233,6 +416,59 @@ const connection = document.querySelector("#connection");
       });
       container.replaceChildren(table);
     };
+
+    const peerTable = document.querySelector("#peer-table");
+    const peerTooltip = document.querySelector("#peer-tooltip");
+    let hoveredPeerTip;
+    let focusedPeerTip;
+    const renderPeerTooltip = () => {
+      const tip = focusedPeerTip || hoveredPeerTip;
+      if (!tip || !tip.isConnected) { peerTooltip.hidden = true; return; }
+      const anchor = tip.getBoundingClientRect();
+      const container = peerTable.getBoundingClientRect();
+      if (anchor.right <= container.left || anchor.left >= container.right || anchor.bottom <= 0 || anchor.top >= innerHeight) {
+        peerTooltip.hidden = true;
+        return;
+      }
+      peerTooltip.textContent = tip.dataset.tip;
+      peerTooltip.hidden = false;
+      const box = peerTooltip.getBoundingClientRect();
+      const left = Math.max(8, Math.min(anchor.left, innerWidth - box.width - 8));
+      const below = anchor.bottom + 8;
+      const top = below + box.height <= innerHeight - 8 ? below : Math.max(8, anchor.top - box.height - 8);
+      peerTooltip.style.left = `${left}px`;
+      peerTooltip.style.top = `${top}px`;
+    };
+    peerTable.addEventListener("pointerover", event => {
+      hoveredPeerTip = event.target.closest(".tip");
+      renderPeerTooltip();
+    });
+    peerTable.addEventListener("pointerout", event => {
+      hoveredPeerTip = event.relatedTarget instanceof Element ? event.relatedTarget.closest(".tip") : null;
+      if (hoveredPeerTip && !peerTable.contains(hoveredPeerTip)) hoveredPeerTip = null;
+      renderPeerTooltip();
+    });
+    peerTable.addEventListener("pointerleave", () => {
+      hoveredPeerTip = null;
+      renderPeerTooltip();
+      if (latestSnapshot && !peerTable.contains(document.activeElement)) render(latestSnapshot);
+    });
+    peerTable.addEventListener("focusin", event => {
+      focusedPeerTip = event.target.closest(".tip");
+      renderPeerTooltip();
+      requestAnimationFrame(renderPeerTooltip);
+    });
+    peerTable.addEventListener("focusout", () => {
+      queueMicrotask(() => {
+        focusedPeerTip = document.activeElement.closest(".tip");
+        if (focusedPeerTip && !peerTable.contains(focusedPeerTip)) focusedPeerTip = null;
+        renderPeerTooltip();
+        if (latestSnapshot && !peerTable.matches(":hover") && !peerTable.contains(document.activeElement)) render(latestSnapshot);
+      });
+    });
+    peerTable.addEventListener("scroll", renderPeerTooltip);
+    window.addEventListener("scroll", renderPeerTooltip);
+    window.addEventListener("resize", renderPeerTooltip);
 
     const refresh = async () => {
       if (authBlocked) return false;
@@ -299,6 +535,16 @@ const connection = document.querySelector("#connection");
     document.querySelector("#authentication").addEventListener("submit", event => {
       event.preventDefault();
       const input = document.querySelector("#token");
+      if (input.value !== token) {
+        activityEvents = [];
+        activityUpdatedAt = undefined;
+        historyPoints = [];
+        historyError = "";
+        selectedChartTimestamp = null;
+        document.querySelector("#activity-list").replaceChildren();
+        document.querySelector("#activity-status").textContent = "";
+        renderHistory();
+      }
       token = input.value;
       input.value = "";
       reconnect();
@@ -337,10 +583,10 @@ const connection = document.querySelector("#connection");
         result.textContent = `Request failed: ${error}`;
       }
     });
-    document.querySelector("#peer-filter").addEventListener("input", () => { peerPage = 0; if (latestSnapshot) render(latestSnapshot); });
-    document.querySelector("#peer-sort").addEventListener("change", () => { peerPage = 0; if (latestSnapshot) render(latestSnapshot); });
-    document.querySelector("#peer-prev").addEventListener("click", () => { peerPage--; if (latestSnapshot) render(latestSnapshot); });
-    document.querySelector("#peer-next").addEventListener("click", () => { peerPage++; if (latestSnapshot) render(latestSnapshot); });
+    document.querySelector("#peer-filter").addEventListener("input", () => { peerPage = 0; if (latestSnapshot) render(latestSnapshot, true); });
+    document.querySelector("#peer-sort").addEventListener("change", () => { peerPage = 0; if (latestSnapshot) render(latestSnapshot, true); });
+    document.querySelector("#peer-prev").addEventListener("click", () => { peerPage--; if (latestSnapshot) render(latestSnapshot, true); });
+    document.querySelector("#peer-next").addEventListener("click", () => { peerPage++; if (latestSnapshot) render(latestSnapshot, true); });
     document.querySelector("#shutdown").addEventListener("click", async () => {
       if (!confirm("Request graceful shutdown of Sentinel?")) return;
       const result = document.querySelector("#action-result");

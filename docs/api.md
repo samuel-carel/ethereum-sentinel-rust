@@ -82,16 +82,39 @@ Add a uniquely named line for each additional operator, with a different token.
 Provision an equivalent restricted directory and ACL on Windows. New Unix audit
 files are created with mode `0600`; permissions of existing files are not changed.
 
-Writes are disabled unless an operator token and `--control-audit-log` are
-configured. The JSONL audit log records the operator name, role, action, time and
-result. Assign each developer a separate named token; the name is not proof of
-identity if a token is shared. Restrict
+Outside the explicit local development mode described below, writes are disabled
+unless an operator token and `--control-audit-log` are configured. The JSONL
+audit log records the operator name, role, action, time and result. Assign each
+developer a separate named token; the name is not proof of identity if a token
+is shared. Restrict
 access to this file and arrange rotation. Actions are not persisted across
 restarts. The process refuses to perform an action if its initial audit write
 fails; a failure writing the result means the action outcome can be uncertain.
 The global limit is 20 failed authentication attempts per minute and 20
-authenticated write requests per minute, shared by all clients; reaching the
+write requests per minute, shared by all clients; reaching the
 failure limit temporarily blocks even legitimate clients.
+
+### Local development mode
+
+For a trusted development computer only, pass `--local-dev` alongside the
+normal network options. For example, from the workspace root:
+
+```powershell
+cargo run -p sentinel -- --mainnet --discover --local-dev
+```
+
+This example starts public Ethereum discovery. Open `http://127.0.0.1:8765`;
+no token is needed for reads or operator actions. The listener remains
+loopback-only and Host, Origin, action-header, JSON and rate-limit checks still
+apply. The application cannot determine whether it is running on a developer's
+computer: **do not enable this mode on a server or shared machine**. Any local
+process or user, including anyone with access through an SSH tunnel, can
+perform operator actions. A warning appears in the terminal and dashboard.
+
+`--local-dev` cannot be combined with token files or `--no-control-plane`.
+Optionally pass `--control-audit-log` for a persistent JSONL audit attributed to
+`local-dev`. Without it, actions are logged at warning level only and may be
+suppressed by the log filter; there is no persistent audit trail.
 
 ### Remote access
 
@@ -118,13 +141,22 @@ With authentication configured, send `Authorization: Bearer <token>` to all
 endpoints except `/`, `/dashboard.css` and `/dashboard.js`. `GET /api/v1/status` returns the latest snapshot;
 `GET /api/v1/events` streams snapshots at most once per second and emits
 `resync` on lag; `GET /api/v1/history` returns up to 600 one-second samples;
-`GET /api/v1/activity` returns up to 200 recent application events. History
+`GET /api/v1/activity-events` returns up to 200 recent application events;
+`GET /api/v1/activity` remains available for compatibility. History
 and activity are in memory and disappear at restart. `GET /metrics` returns
 Prometheus text. `GET /healthz` returns 200 only while at least one peer is
 known connected, discovery is not starting, failed or stopped, and a configured
 execution RPC is fresh; otherwise it returns 503. In single-peer mode a peer
 is only marked connected after its first eth message, so a connected but
 silent peer may be reported as degraded.
+
+The history chart offers one-, five- and ten-minute windows with UTC time and
+metric axes. Hover, tap, or focus the chart and use the arrow keys to inspect a
+sample. The activity panel retries failed requests and keeps the last received
+events visible, marking when the last successful refresh occurred.
+The peer table scrolls horizontally when needed. Peer values update in place;
+changes to the displayed rows are deferred while interacting with the table
+and applied when the pointer or focus leaves it.
 
 `--execution-rpc` points to a trusted HTTP(S) execution JSON-RPC endpoint
 without embedded credentials. Every 15 seconds Sentinel checks `net_version`
@@ -136,8 +168,16 @@ a verified execution head. Candidate counts are discovery events, not unique
 nodes; unavailable values are `null`, not zero. Relay counts represent
 scheduled messages, not guaranteed deliveries.
 
-All writes require an operator bearer token, `Content-Type: application/json`
-and `X-Sentinel-Action: 1`; cross-origin requests are rejected. The following
+With `--discover --mainnet`, discovery normally forwards only ENR records
+whose advertised fork hash matches the configured hash. The dashboard's ENR
+fork-mismatch counter counts mismatching events since discovery last started,
+not unique nodes or all rejected records. A peer is not accepted as an
+Ethereum session until its ETH Status passes the existing network, genesis
+and fork validation.
+
+Outside local development mode, all writes require an operator bearer token.
+In both modes writes require `Content-Type: application/json` and
+`X-Sentinel-Action: 1`; cross-origin requests are rejected. The following
 JSON requests are supported:
 
 * `POST /api/v1/actions/shutdown`, body `{}`: request graceful shutdown.

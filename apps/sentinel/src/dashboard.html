@@ -8,6 +8,7 @@
 </head>
 <body>
   <h1>Ethereum Sentinel</h1>
+  <p id="local-dev-warning" class="local-dev-warning" role="alert" hidden>Local development mode: operator actions require no authentication. Anyone with access to this port, including through an SSH tunnel, can control Sentinel. Do not use on a server.</p>
   <div id="connection" class="muted" role="status" aria-live="polite">Connecting to local control plane…</div>
   <form id="authentication">
     <label for="token">Bearer token (optional for local read-only access)</label>
@@ -28,11 +29,15 @@
   <section><h2>Recent history (up to 10 minutes)</h2>
     <label for="history-metric">Metric</label>
     <select id="history-metric"><option value="connected_peers">Connected peers</option><option value="message_rate">ETH messages/s</option><option value="drop_rate">Relay drops/s</option><option value="cpu_percent">CPU %</option><option value="resident_memory_bytes">Resident bytes</option></select>
-    <canvas id="history-chart" width="900" height="180" role="img" aria-label="Recent metric history"></canvas>
-    <p id="history-caption" class="muted"></p>
+    <label for="history-range">Time range</label>
+    <select id="history-range"><option value="60">Last minute</option><option value="300">Last 5 minutes</option><option value="600" selected>Last 10 minutes</option></select>
+    <div class="history-scroll"><canvas id="history-chart" width="900" height="260" tabindex="0" role="img" aria-label="Recent metric history; use left and right arrow keys to inspect samples" aria-describedby="history-caption history-point"></canvas></div>
+    <p id="history-caption" class="muted" role="status"></p>
+    <p id="history-point" class="history-point" aria-live="polite">Hover, tap or use arrow keys to inspect a sample.</p>
   </section>
   <section><h2>Recent activity</h2>
     <label for="activity-filter">Filter activity</label> <input id="activity-filter" type="search">
+    <p id="activity-status" class="muted" role="status"></p>
     <ul id="activity-list"></ul>
   </section>
   <section id="peers"><h2>Peers and sessions</h2>
@@ -42,6 +47,7 @@
     <div id="peer-table"></div>
     <p><button id="peer-prev" type="button">Previous</button> <span id="peer-page" aria-live="polite"></span> <button id="peer-next" type="button">Next</button></p>
   </section>
+  <div id="peer-tooltip" role="tooltip" hidden></div>
   <script src="/dashboard.js" defer></script>
 </body>
 </html>

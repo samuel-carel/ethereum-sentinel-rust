@@ -118,6 +118,9 @@ struct Args {
     /// Disable the local control plane.
     #[arg(long)]
     no_control_plane: bool,
+    /// Allow unauthenticated control-plane actions on a trusted development machine.
+    #[arg(long, conflicts_with_all = ["no_control_plane", "control_viewer_token_file", "control_operator_token_file"])]
+    local_dev: bool,
     /// File containing the control-plane read-only bearer token.
     #[arg(long)]
     control_viewer_token_file: Option<PathBuf>,
@@ -378,10 +381,15 @@ fn push_valid_record(
     }
 }
 
+#[derive(Clone, Copy)]
+struct DiscoveryFilter {
+    expected_fork_hash: Option<[u8; 4]>,
+}
+
 fn collect_discovered_targets(
     update: DiscoveryUpdate,
     bootnode_ids: &HashSet<[u8; 64]>,
-    expected_fork_hash: Option<[u8; 4]>,
+    filter: DiscoveryFilter,
     out: &mut Vec<PeerTarget>,
     enr_filtered: &mut u64,
     seen_forks: &mut HashMap<[u8; 4], u64>,
@@ -389,7 +397,7 @@ fn collect_discovered_targets(
     match update {
         DiscoveryUpdate::EnrForkId(record, fork_id) => {
             *seen_forks.entry(fork_id.hash.0).or_insert(0) += 1;
-            if let Some(expected) = expected_fork_hash
+            if let Some(expected) = filter.expected_fork_hash
                 && fork_id.hash.0 != expected
             {
                 *enr_filtered += 1;
@@ -398,7 +406,7 @@ fn collect_discovered_targets(
             push_valid_record(record, bootnode_ids, out);
         }
         DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
-            if expected_fork_hash.is_none() {
+            if filter.expected_fork_hash.is_none() {
                 push_valid_record(record, bootnode_ids, out);
             }
         }
@@ -407,7 +415,7 @@ fn collect_discovered_targets(
                 collect_discovered_targets(
                     item,
                     bootnode_ids,
-                    expected_fork_hash,
+                    filter,
                     out,
                     enr_filtered,
                     seen_forks,
@@ -420,7 +428,7 @@ fn collect_discovered_targets(
 
 async fn run_discovery_stream(
     bootnodes_path: Option<PathBuf>,
-    expected_fork_hash: Option<[u8; 4]>,
+    filter: DiscoveryFilter,
     discovered_tx: mpsc::Sender<PeerTarget>,
     shutdown: Arc<AtomicBool>,
     control_plane: Option<ControlPlane>,
@@ -437,7 +445,7 @@ async fn run_discovery_stream(
         stage = "DISCOVERY_STARTED",
         local_addr = %discovery.local_addr(),
         bootnodes = bootnodes.len(),
-        enr_fork_filter = ?expected_fork_hash.map(hex::encode),
+        enr_fork_filter = ?filter.expected_fork_hash.map(hex::encode),
         "discv4 live discovery started"
     );
     let mut updates = match discovery.update_stream().await {
@@ -450,7 +458,10 @@ async fn run_discovery_stream(
         }
     };
     if let Some(panel) = &control_plane {
-        panel.update(|snapshot| snapshot.discovery.state = "running".to_owned());
+        panel.update(|snapshot| {
+            snapshot.discovery.state = "running".to_owned();
+            snapshot.discovery.rejected_candidates = filter.expected_fork_hash.map(|_| 0);
+        });
         panel.record_event("discovery", "discovery started");
     }
 
@@ -464,7 +475,7 @@ async fn run_discovery_stream(
             ticker.tick().await;
             if let Ok(Ok(records)) =
                 tokio::time::timeout(Duration::from_secs(3), lookup_disc.lookup_random()).await
-                && expected_fork_hash.is_none()
+                && filter.expected_fork_hash.is_none()
             {
                 let mut batch = Vec::with_capacity(records.len());
                 let mut ignored = 0u64;
@@ -473,7 +484,7 @@ async fn run_discovery_stream(
                     collect_discovered_targets(
                         DiscoveryUpdate::Added(record),
                         &lookup_bootnodes,
-                        None,
+                        filter,
                         &mut batch,
                         &mut ignored,
                         &mut ignored_forks,
@@ -499,11 +510,17 @@ async fn run_discovery_stream(
                 collect_discovered_targets(
                     update,
                     &bootnode_ids,
-                    expected_fork_hash,
+                    filter,
                     &mut buffer,
                     &mut enr_filtered,
                     &mut seen_forks,
                 );
+                if let Some(panel) = &control_plane {
+                    panel.update(|snapshot| {
+                        snapshot.discovery.rejected_candidates =
+                            filter.expected_fork_hash.map(|_| enr_filtered);
+                    });
+                }
                 for target in buffer.drain(..) {
                     enr_accepted += 1;
                     if !send_discovered(&discovered_tx, target, &shutdown).await {
@@ -559,7 +576,7 @@ async fn send_discovered(
 
 async fn supervise_discovery(
     bootnodes_path: Option<PathBuf>,
-    expected_fork_hash: Option<[u8; 4]>,
+    filter: DiscoveryFilter,
     tx: mpsc::Sender<PeerTarget>,
     shutdown: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
@@ -581,7 +598,7 @@ async fn supervise_discovery(
         let stop = Arc::new(AtomicBool::new(false));
         let mut task = tokio::spawn(run_discovery_stream(
             bootnodes_path.clone(),
-            expected_fork_hash,
+            filter,
             tx.clone(),
             Arc::clone(&stop),
             panel.clone(),
@@ -1212,7 +1229,16 @@ async fn main() -> anyhow::Result<()> {
             args.control_viewer_token_file.as_deref(),
             args.control_operator_token_file.as_deref(),
             args.control_audit_log.as_deref(),
+            args.local_dev,
         )?;
+        if args.local_dev {
+            eprintln!(
+                "WARNING: --local-dev enables unauthenticated operator actions on loopback. Any local user or SSH tunnel can control Sentinel; never use this mode on a server."
+            );
+            if args.control_audit_log.is_none() {
+                eprintln!("WARNING: no persistent control-plane audit log is configured.");
+            }
+        }
         panel.set_log_filter(filter_handle);
         if let Some(endpoint) = &args.execution_rpc {
             let url = reqwest::Url::parse(endpoint)?;
@@ -1350,7 +1376,7 @@ async fn main() -> anyhow::Result<()> {
             let alive = Arc::new(AtomicBool::new(true));
             let handle = tokio::spawn(supervise_discovery(
                 bootnodes_path,
-                expected_fork_hash,
+                DiscoveryFilter { expected_fork_hash },
                 tx,
                 discovery_shutdown,
                 Arc::clone(&paused),
@@ -1520,6 +1546,102 @@ async fn main() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn discovery_fork_filter_rejects_unverified_and_mismatched_candidates() {
+        let record = reth_discv4::NodeRecord {
+            id: concat!(
+                "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8"
+            )
+            .parse()
+            .unwrap(),
+            address: "8.8.8.8".parse().unwrap(),
+            tcp_port: 30303,
+            udp_port: 30303,
+        };
+        let bootnodes = HashSet::new();
+        let mut output = Vec::new();
+        let mut filtered = 0;
+        let mut forks = HashMap::new();
+        collect_discovered_targets(
+            DiscoveryUpdate::Batch(vec![
+                DiscoveryUpdate::Added(record),
+                DiscoveryUpdate::DiscoveredAtCapacity(record),
+            ]),
+            &bootnodes,
+            DiscoveryFilter {
+                expected_fork_hash: Some([1; 4]),
+            },
+            &mut output,
+            &mut filtered,
+            &mut forks,
+        );
+        assert!(output.is_empty());
+        collect_discovered_targets(
+            DiscoveryUpdate::Added(record),
+            &bootnodes,
+            DiscoveryFilter {
+                expected_fork_hash: None,
+            },
+            &mut output,
+            &mut filtered,
+            &mut forks,
+        );
+        assert_eq!(output.len(), 1);
+        assert_eq!(filtered, 0);
+
+        output.clear();
+        let bootnodes = HashSet::from([record.id.0]);
+        collect_discovered_targets(
+            DiscoveryUpdate::Added(record),
+            &bootnodes,
+            DiscoveryFilter {
+                expected_fork_hash: None,
+            },
+            &mut output,
+            &mut filtered,
+            &mut forks,
+        );
+        assert!(output.is_empty());
+
+        let fork_id = serde_json::from_value(serde_json::json!({
+            "hash": [0, 0, 0, 0],
+            "next": 0
+        }))
+        .unwrap();
+        collect_discovered_targets(
+            DiscoveryUpdate::EnrForkId(record, fork_id),
+            &HashSet::new(),
+            DiscoveryFilter {
+                expected_fork_hash: Some([1; 4]),
+            },
+            &mut output,
+            &mut filtered,
+            &mut forks,
+        );
+        assert!(output.is_empty());
+        assert_eq!(filtered, 1);
+        collect_discovered_targets(
+            DiscoveryUpdate::EnrForkId(record, fork_id),
+            &HashSet::new(),
+            DiscoveryFilter {
+                expected_fork_hash: Some([0; 4]),
+            },
+            &mut output,
+            &mut filtered,
+            &mut forks,
+        );
+        assert_eq!(output.len(), 1);
+    }
+
+    #[test]
+    fn removed_unverified_discovery_option_is_rejected() {
+        assert!(
+            Args::try_parse_from(["sentinel", "--discover", "--discovery-allow-unverified"])
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn discovery_send_stops_when_queue_is_full() {
         let (sender, _receiver) = mpsc::channel(1);
@@ -1565,7 +1687,9 @@ mod tests {
         let (sender, _receiver) = mpsc::channel(16);
         let task = tokio::spawn(supervise_discovery(
             Some(bootnodes),
-            None,
+            DiscoveryFilter {
+                expected_fork_hash: Some([1; 4]),
+            },
             sender,
             Arc::clone(&shutdown),
             Arc::clone(&paused),
@@ -1585,6 +1709,7 @@ mod tests {
             }
         };
         wait_for("running").await;
+        assert_eq!(panel.snapshot().discovery.rejected_candidates, Some(0));
         paused.store(true, Ordering::Relaxed);
         wait_for("paused").await;
         paused.store(false, Ordering::Relaxed);
@@ -1753,6 +1878,41 @@ mod tests {
         assert_eq!(args.max_duration, None);
         let status = args.resolve_status().unwrap();
         assert_eq!(status.network_id, LOCAL_NETWORK_ID);
+    }
+
+    #[test]
+    fn local_dev_requires_explicit_flag_and_rejects_incompatible_options() {
+        let node = "aa".repeat(64);
+        let args = Args::try_parse_from(["sentinel", "--remote-id", &node]).unwrap();
+        assert!(!args.local_dev);
+        let args = Args::try_parse_from(["sentinel", "--remote-id", &node, "--local-dev"]).unwrap();
+        assert!(args.local_dev);
+        for option in [
+            "--control-viewer-token-file",
+            "--control-operator-token-file",
+        ] {
+            assert!(
+                Args::try_parse_from([
+                    "sentinel",
+                    "--remote-id",
+                    &node,
+                    "--local-dev",
+                    option,
+                    "token"
+                ])
+                .is_err()
+            );
+        }
+        assert!(
+            Args::try_parse_from([
+                "sentinel",
+                "--remote-id",
+                &node,
+                "--local-dev",
+                "--no-control-plane"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

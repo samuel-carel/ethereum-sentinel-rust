@@ -5,11 +5,20 @@
     section { border: 1px solid #293544; border-radius: 10px; padding: 1rem; background: #171f29; }
     .state { font-weight: 700; } .healthy { color: #63d297; } .unhealthy { color: #ff7b72; }
     table { width: 100%; border-collapse: collapse; } th, td { padding: .45rem .5rem; border-bottom: 1px solid #293544; text-align: left; vertical-align: top; }
-    #peer-table { overflow-x: auto; } #history-chart { width: 100%; height: auto; } button, input { font: inherit; padding: .4rem; }
+    #peer-table { overflow-x: auto; } #peer-table table { width: max-content; min-width: 100%; }
+    #peer-table th, #peer-table td { white-space: nowrap; overflow-wrap: normal; }
+    #peer-table .tip::after { display: none; }
+    #peer-tooltip { position: fixed; z-index: 20; box-sizing: border-box; width: min(340px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; overflow-wrap: anywhere; pointer-events: none; padding: .5rem .65rem; background: #0b1017; border: 1px solid #3a4a5e; border-radius: 6px; color: #e6edf3; font-size: .85rem; line-height: 1.4; box-shadow: 0 4px 12px rgba(0, 0, 0, .4); }
+    #history-chart { width: 100%; height: auto; } button, input { font: inherit; padding: .4rem; }
+    .history-scroll { overflow-x: auto; margin-top: .75rem; }
+    #history-chart { display: block; min-width: 700px; cursor: crosshair; }
+    #history-chart:focus-visible { outline: 2px solid #63d297; outline-offset: 3px; }
+    .history-point { min-height: 1.5em; color: #c9d6e2; }
     td { color: #c9d6e2; overflow-wrap: anywhere; } td.num { text-align: right; font-variant-numeric: tabular-nums; }
     .kv th { width: 55%; font-weight: 400; color: #9fb3c8; }
     .mono { font-family: ui-monospace, Consolas, monospace; font-size: .85rem; }
     #connection { margin: 1rem 0; }
+    .local-dev-warning { color: #ffe4a3; background: #593900; border: 1px solid #e8a000; padding: .8rem; border-radius: 6px; font-weight: 700; }
     .tip { position: relative; cursor: help; border-bottom: 1px dotted #93a4b7; outline: none; }
     .tip:hover::after, .tip:focus::after, .tip.open::after {
       content: attr(data-tip); position: absolute; left: 0; top: 100%; z-index: 10; width: max-content; max-width: 340px;

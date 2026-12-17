@@ -48,6 +48,8 @@ pub struct PoolSummary {
 pub struct ServerSnapshot {
     pub state: String,
     pub version: String,
+    #[serde(default)]
+    pub local_dev: bool,
     pub uptime_seconds: u64,
     pub network_id: u64,
     pub genesis_hash: String,
@@ -177,6 +179,7 @@ pub struct ControlPlane {
     events: broadcast::Sender<String>,
     viewer_token: Option<[u8; 32]>,
     operator_tokens: Vec<Credential>,
+    local_dev: bool,
     audit: Option<Arc<Mutex<std::fs::File>>>,
     shutdown: Arc<AtomicBool>,
     rate: Arc<Mutex<RateLimits>>,
@@ -215,6 +218,7 @@ impl ControlPlane {
             events,
             viewer_token: None,
             operator_tokens: Vec::new(),
+            local_dev: false,
             audit: None,
             shutdown,
             rate: Arc::new(Mutex::new(RateLimits {
@@ -271,7 +275,12 @@ impl ControlPlane {
         viewer_file: Option<&Path>,
         operator_file: Option<&Path>,
         audit_file: Option<&Path>,
+        local_dev: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !local_dev || (viewer_file.is_none() && operator_file.is_none()),
+            "local development mode cannot be combined with token files"
+        );
         self.viewer_token = viewer_file.map(read_token_hash).transpose()?;
         self.operator_tokens = operator_file
             .map(read_operator_tokens)
@@ -280,7 +289,7 @@ impl ControlPlane {
         if !self.operator_tokens.is_empty() && audit_file.is_none() {
             anyhow::bail!("an audit file is required when the operator token is configured");
         }
-        if self.operator_tokens.is_empty() && audit_file.is_some() {
+        if self.operator_tokens.is_empty() && audit_file.is_some() && !local_dev {
             anyhow::bail!("an operator token is required when an audit file is configured");
         }
         if self.viewer_token.is_some_and(|viewer| {
@@ -302,6 +311,8 @@ impl ControlPlane {
                 options.open(path).map(|file| Arc::new(Mutex::new(file)))
             })
             .transpose()?;
+        self.local_dev = local_dev;
+        self.update(|snapshot| snapshot.server.local_dev = local_dev);
         Ok(())
     }
 
@@ -339,6 +350,7 @@ impl ControlPlane {
             .route("/api/v1/status", get(status))
             .route("/api/v1/events", get(events))
             .route("/api/v1/history", get(history))
+            .route("/api/v1/activity-events", get(activity))
             .route("/api/v1/activity", get(activity))
             .route("/api/v1/actions/shutdown", post(shutdown))
             .route("/api/v1/actions/peer", post(peer_action))
@@ -469,6 +481,10 @@ async fn log_level(
 }
 
 fn write_audit(control_plane: &ControlPlane, entry: &serde_json::Value) -> anyhow::Result<()> {
+    if control_plane.local_dev && control_plane.audit.is_none() {
+        tracing::warn!(%entry, "local development action (no audit file configured)");
+        return Ok(());
+    }
     let audit = control_plane
         .audit
         .as_ref()
@@ -878,8 +894,13 @@ async fn validate_local_request(
         }
     }
     if is_write {
-        let Some(actor) = operator_identity(headers, &control_plane.operator_tokens) else {
-            return auth_failure(&control_plane);
+        let actor = if control_plane.local_dev {
+            "local-dev".to_owned()
+        } else {
+            let Some(actor) = operator_identity(headers, &control_plane.operator_tokens) else {
+                return auth_failure(&control_plane);
+            };
+            actor
         };
         if headers
             .get("x-sentinel-action")
@@ -1107,6 +1128,7 @@ mod tests {
             },
             Arc::new(AtomicBool::new(false)),
         );
+        control_plane.record_event("test", "example event");
         let listener = ControlPlane::bind("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
@@ -1130,14 +1152,140 @@ mod tests {
         assert_eq!(status.server.state, "healthy");
         assert_eq!(status.server.network_id, 1);
 
+        let activity = client
+            .get(format!("http://{address}/api/v1/activity-events"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let legacy_activity = client
+            .get(format!("http://{address}/api/v1/activity"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(activity, legacy_activity);
+        assert_eq!(activity[0]["message"], "example event");
+
         let rejected = client
-            .get(endpoint)
+            .get(&endpoint)
             .header("Origin", "http://example.test")
             .send()
             .await
             .unwrap();
         assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let action = format!("http://{address}/api/v1/actions/shutdown");
+        let rejected = client
+            .post(action)
+            .header("X-Sentinel-Action", "1")
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            ControlPlane::bind("0.0.0.0:0".parse().unwrap())
+                .await
+                .is_err()
+        );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn local_dev_allows_actions_without_token_but_keeps_request_checks() {
+        let directory = tempfile::tempdir().unwrap();
+        for persist_audit in [false, true] {
+            let audit = directory.path().join("local-audit.jsonl");
+            let shutdown_flag = Arc::new(AtomicBool::new(false));
+            let mut panel =
+                ControlPlane::new(DashboardSnapshot::default(), Arc::clone(&shutdown_flag));
+            let audit_file = persist_audit.then_some(audit.as_path());
+            panel.configure_auth(None, None, audit_file, true).unwrap();
+            let listener = ControlPlane::bind("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { panel.serve(listener).await.unwrap() });
+            let client = reqwest::Client::new();
+            let base = format!("http://{address}");
+            let snapshot: DashboardSnapshot = client
+                .get(format!("{base}/api/v1/status"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(snapshot.server.local_dev);
+            let action = format!("{base}/api/v1/actions/shutdown");
+            let response = client
+                .post(&action)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let response = client
+                .post(&action)
+                .header("X-Sentinel-Action", "1")
+                .header("Origin", "http://example.test")
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(!shutdown_flag.load(Ordering::Relaxed));
+            let response = client
+                .post(&action)
+                .header("X-Sentinel-Action", "1")
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert!(shutdown_flag.load(Ordering::Relaxed));
+            if persist_audit {
+                let entry: serde_json::Value = serde_json::from_str(
+                    std::fs::read_to_string(&audit)
+                        .unwrap()
+                        .lines()
+                        .last()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(entry["actor"], "local-dev");
+                assert_eq!(entry["action"], "shutdown");
+            }
+            server.abort();
+        }
+    }
+
+    #[test]
+    fn local_dev_rejects_token_configuration() {
+        let mut panel = ControlPlane::new(
+            DashboardSnapshot::default(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(
+            panel
+                .configure_auth(Some(Path::new("unused")), None, None, true)
+                .is_err()
+        );
+        assert!(
+            panel
+                .configure_auth(None, Some(Path::new("unused")), None, true)
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1158,7 +1306,12 @@ mod tests {
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let mut panel = ControlPlane::new(DashboardSnapshot::default(), Arc::clone(&shutdown_flag));
         panel
-            .configure_auth(Some(&viewer_file), Some(&operator_file), Some(&audit_file))
+            .configure_auth(
+                Some(&viewer_file),
+                Some(&operator_file),
+                Some(&audit_file),
+                false,
+            )
             .unwrap();
         let (filter, handle) =
             tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("info"));
