@@ -40,6 +40,13 @@ impl EthStatus {
         }
     }
 
+    /// Sets the advertised head block number and hash.
+    pub fn with_head(mut self, latest_block: u64, latest_block_hash: [u8; 32]) -> Self {
+        self.latest_block = latest_block;
+        self.latest_block_hash = latest_block_hash;
+        self
+    }
+
     pub fn encode_rlp(&self) -> Vec<u8> {
         let mut stream = rlp::RlpStream::new_list(7);
         stream.append(&self.protocol_version);

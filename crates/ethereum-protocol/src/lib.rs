@@ -4,6 +4,7 @@ mod devp2p;
 mod error;
 mod eth_message;
 mod eth_status;
+mod multi_peer;
 mod rlpx;
 mod session;
 mod snappy;
@@ -19,6 +20,9 @@ pub use eth_message::{
 pub use eth_status::{
     ETH_PROTOCOL_VERSION, ETH68_PROTOCOL_VERSION, EthStatus, ForkId, decode_eth68_status_message,
     encode_eth68_status_message,
+};
+pub use multi_peer::{
+    MultiPeerConfig, PeerEvent, PeerPool, PeerTarget, PoolSnapshot, SharedStatus, run_peer_task,
 };
 pub use session::{
     SessionAttemptRecord, SessionConfig, SessionManager, SessionOutcome, SessionStats,
