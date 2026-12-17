@@ -1,0 +1,21 @@
+
+# Python environment
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Credentials
+.env
+.env.*
+
+# Generated benchmark data
+data/raw/
+data/simulated/
+data/processed/
+results/
+logs/
+
