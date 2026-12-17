@@ -8,6 +8,7 @@ use subtle::ConstantTimeEq;
 use tiny_keccak::{Hasher, Keccak};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
 type Aes128Ctr = ctr::Ctr128BE<Aes128>;
 type Aes256Ctr = ctr::Ctr128BE<Aes256>;
@@ -421,6 +422,125 @@ impl RlpxClient {
 
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
         self.stream
+            .shutdown()
+            .await
+            .context("shutting down RLPx TCP stream")
+    }
+
+    pub(crate) fn into_split(self) -> (RlpxReader, RlpxWriter) {
+        let (reader, writer) = self.stream.into_split();
+        (
+            RlpxReader {
+                reader,
+                ingress_aes: self.ingress_aes,
+                ingress_mac: self.ingress_mac,
+            },
+            RlpxWriter {
+                writer,
+                egress_aes: self.egress_aes,
+                egress_mac: self.egress_mac,
+            },
+        )
+    }
+}
+
+pub(crate) struct RlpxReader {
+    reader: OwnedReadHalf,
+    ingress_aes: Aes256Ctr,
+    ingress_mac: FrameMac,
+}
+
+impl RlpxReader {
+    pub(crate) async fn receive(&mut self) -> Result<Vec<u8>> {
+        let mut header = [0u8; 16];
+        let mut header_tag = [0u8; 16];
+        self.reader
+            .read_exact(&mut header)
+            .await
+            .context("reading RLPx frame header")?;
+        self.reader
+            .read_exact(&mut header_tag)
+            .await
+            .context("reading RLPx frame header MAC")?;
+
+        self.ingress_mac.update_header(&header);
+        if !bool::from(self.ingress_mac.digest().ct_eq(&header_tag)) {
+            anyhow::bail!("RLPx frame header MAC verification failed");
+        }
+        let mut header_plain = header;
+        self.ingress_aes.apply_keystream(&mut header_plain);
+        let size = ((header_plain[0] as usize) << 16)
+            | ((header_plain[1] as usize) << 8)
+            | header_plain[2] as usize;
+        anyhow::ensure!(
+            (1..=MAX_RLPX_FRAME_SIZE).contains(&size),
+            "invalid RLPx frame payload size: {size}"
+        );
+        anyhow::ensure!(
+            header_plain[3..6] == [0xc2, 0x80, 0x80] && header_plain[6..] == [0; 10],
+            "invalid RLPx frame header data"
+        );
+        let padded = (size + 15) & !15;
+        let mut body = vec![0u8; padded];
+        let mut body_tag = [0u8; 16];
+        self.reader
+            .read_exact(&mut body)
+            .await
+            .context("reading RLPx frame body")?;
+        self.reader
+            .read_exact(&mut body_tag)
+            .await
+            .context("reading RLPx frame body MAC")?;
+
+        self.ingress_mac.update_body(&body);
+        if !bool::from(self.ingress_mac.digest().ct_eq(&body_tag)) {
+            anyhow::bail!("RLPx frame body MAC verification failed");
+        }
+        self.ingress_aes.apply_keystream(&mut body);
+        body.truncate(size);
+        Ok(body)
+    }
+}
+
+pub(crate) struct RlpxWriter {
+    writer: OwnedWriteHalf,
+    egress_aes: Aes256Ctr,
+    egress_mac: FrameMac,
+}
+
+impl RlpxWriter {
+    pub(crate) async fn send(&mut self, payload: &[u8]) -> Result<()> {
+        anyhow::ensure!(
+            !payload.is_empty() && payload.len() <= MAX_RLPX_FRAME_SIZE,
+            "RLPx frame payload length {} is outside 1..={MAX_RLPX_FRAME_SIZE}",
+            payload.len()
+        );
+        let mut header_plain = [0u8; 16];
+        let payload_len = u32::try_from(payload.len()).context("RLPx frame payload too large")?;
+        header_plain[..3].copy_from_slice(&payload_len.to_be_bytes()[1..]);
+        header_plain[3..6].copy_from_slice(&[0xc2, 0x80, 0x80]);
+        let mut header_encrypted = header_plain;
+        self.egress_aes.apply_keystream(&mut header_encrypted);
+        self.egress_mac.update_header(&header_encrypted);
+        let header_tag = self.egress_mac.digest();
+
+        let padded_len = (payload.len() + 15) & !15;
+        let mut body_plain = vec![0u8; padded_len];
+        body_plain[..payload.len()].copy_from_slice(payload);
+        let mut body_encrypted = body_plain;
+        self.egress_aes.apply_keystream(&mut body_encrypted);
+        self.egress_mac.update_body(&body_encrypted);
+        let body_tag = self.egress_mac.digest();
+
+        self.writer.write_all(&header_encrypted).await?;
+        self.writer.write_all(&header_tag).await?;
+        self.writer.write_all(&body_encrypted).await?;
+        self.writer.write_all(&body_tag).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        self.writer
             .shutdown()
             .await
             .context("shutting down RLPx TCP stream")

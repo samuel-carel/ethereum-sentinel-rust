@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "sentinel"
 version.workspace = true
 edition.workspace = true
@@ -10,8 +10,11 @@ anyhow.workspace = true
 clap.workspace = true
 ethereum-protocol = { path = "../../crates/ethereum-protocol" }
 hex.workspace = true
+peer-discovery = { path = "../../crates/peer-discovery" }
+reth-discv4 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.7.0" }
 serde_json.workspace = true
 tx-pipeline = { path = "../../crates/tx-pipeline" }
 tokio.workspace = true
+tokio-stream = "0.1"
 tracing.workspace = true
 tracing-subscriber.workspace = true

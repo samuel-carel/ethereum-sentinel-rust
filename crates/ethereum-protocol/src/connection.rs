@@ -5,11 +5,17 @@ use crate::devp2p::{
 };
 use crate::error::{ProtocolError, ProtocolErrorKind, Result};
 use crate::eth_message::{self, EthMessage};
-use crate::eth_status::{ETH_PROTOCOL_VERSION, EthStatus};
-use crate::rlpx::RlpxClient;
+use crate::eth_status::{
+    ETH_PROTOCOL_VERSION, ETH68_PROTOCOL_VERSION, EthStatus, decode_eth68_status_message,
+    decode_status_message, encode_eth68_status_message, encode_status_message,
+};
+use crate::rlpx::{RlpxClient, RlpxReader, RlpxWriter};
 use anyhow::Context;
 use std::time::{Duration, Instant};
 use tokio::time::timeout;
+
+const SUPPORTED_ETH_VERSIONS: [u16; 2] =
+    [ETH68_PROTOCOL_VERSION as u16, ETH_PROTOCOL_VERSION as u16];
 
 #[derive(Clone, Debug)]
 pub struct PeerInfo {
@@ -52,10 +58,13 @@ impl EthereumConnection {
             "remote ECIES ACK authenticated and decoded"
         );
 
-        let capabilities = vec![Capability {
-            name: "eth".to_owned(),
-            version: ETH_PROTOCOL_VERSION as u16,
-        }];
+        let capabilities: Vec<Capability> = SUPPORTED_ETH_VERSIONS
+            .iter()
+            .map(|&version| Capability {
+                name: "eth".to_owned(),
+                version,
+            })
+            .collect();
         let hello = devp2p::encode_hello(rlpx.local_id(), &config.client_id, &capabilities);
         timeout(config.timeout, rlpx.send(&hello))
             .await
@@ -141,17 +150,18 @@ impl EthereumConnection {
         );
 
         let local_status =
-            crate::eth_status::encode_status_message(&config.local_status).map_err(|error| {
-                ProtocolError::new(ProtocolErrorKind::Message, error)
-                    .with_stage("ETH_STATUS_ENCODE")
-                    .with_peer_client_id(peer_client_id.clone())
-            })?;
+            encode_local_status(&config.local_status, eth_version, &config.total_difficulty)
+                .map_err(|error| {
+                    ProtocolError::new(ProtocolErrorKind::Message, error)
+                        .with_stage("ETH_STATUS_ENCODE")
+                        .with_peer_client_id(peer_client_id.clone())
+                })?;
         timeout(config.timeout, rlpx.send(&local_status))
             .await
             .map_err(|_| {
                 ProtocolError::new(
                     ProtocolErrorKind::Handshake,
-                    anyhow::anyhow!("eth/69 Status send timed out"),
+                    anyhow::anyhow!("eth/{eth_version} Status send timed out"),
                 )
                 .with_stage("ETH_STATUS_SEND")
                 .with_peer_client_id(peer_client_id.clone())
@@ -161,14 +171,18 @@ impl EthereumConnection {
                     .with_stage("ETH_STATUS_SEND")
                     .with_peer_client_id(peer_client_id.clone())
             })?;
-        tracing::info!(stage = "ETH_STATUS_SEND", "sent compressed eth/69 Status");
+        tracing::info!(
+            stage = "ETH_STATUS_SEND",
+            eth_version,
+            "sent compressed eth Status"
+        );
 
         let status_frame = timeout(config.timeout, rlpx.receive())
             .await
             .map_err(|_| {
                 ProtocolError::new(
                     ProtocolErrorKind::Handshake,
-                    anyhow::anyhow!("eth/69 Status receive timed out"),
+                    anyhow::anyhow!("eth/{eth_version} Status receive timed out"),
                 )
                 .with_stage("ETH_STATUS_RECV")
                 .with_peer_client_id(peer_client_id.clone())
@@ -186,24 +200,26 @@ impl EthereumConnection {
             tracing::warn!(
                 stage = "ETH_STATUS_DISCONNECTED",
                 client_id = %peer_client_id,
+                eth_version,
                 reason = %reason,
                 code = reason.code(),
-                "remote peer disconnected during eth/69 Status exchange"
+                "remote peer disconnected during eth Status exchange"
             );
             return Err(ProtocolError::new(
                 ProtocolErrorKind::PeerClosed,
-                anyhow::anyhow!("remote peer disconnected during eth/69 Status: {reason}"),
+                anyhow::anyhow!(
+                    "remote peer disconnected during eth/{eth_version} Status: {reason}"
+                ),
             )
             .with_stage("ETH_STATUS")
             .with_peer_client_id(peer_client_id)
             .with_disconnect_reason(reason));
         }
-        let remote_status =
-            crate::eth_status::decode_status_message(&status_frame).map_err(|error| {
-                ProtocolError::new(ProtocolErrorKind::Handshake, error)
-                    .with_stage("ETH_STATUS_DECODE")
-                    .with_peer_client_id(peer_client_id.clone())
-            })?;
+        let remote_status = decode_remote_status(&status_frame, eth_version).map_err(|error| {
+            ProtocolError::new(ProtocolErrorKind::Handshake, error)
+                .with_stage("ETH_STATUS_DECODE")
+                .with_peer_client_id(peer_client_id.clone())
+        })?;
         tracing::info!(
             stage = "ETH_STATUS_RECEIVED",
             client_id = %peer_client_id,
@@ -214,16 +230,19 @@ impl EthereumConnection {
             fork_next = remote_status.fork_id.next,
             earliest_block = remote_status.earliest_block,
             latest_block = remote_status.latest_block,
-            "decoded remote eth/69 Status"
+            "decoded remote eth Status"
         );
+        let mut expected_status = config.local_status.clone();
+        expected_status.protocol_version = u32::from(eth_version);
         if let Err(error) =
-            remote_status.validate_against(&config.local_status, config.local_status.latest_block)
+            remote_status.validate_against(&expected_status, config.local_status.latest_block)
         {
             tracing::error!(
                 stage = "ETH_STATUS_REJECTED",
                 client_id = %peer_client_id,
+                eth_version,
                 error = %error,
-                "remote eth/69 Status is incompatible"
+                "remote eth Status is incompatible"
             );
             return Err(
                 ProtocolError::new(ProtocolErrorKind::IncompatiblePeer, error)
@@ -234,10 +253,11 @@ impl EthereumConnection {
         tracing::info!(
             stage = "ETH_STATUS_VALIDATED",
             client_id = %peer_client_id,
+            eth_version,
             network_id = remote_status.network_id,
             genesis_hash = %hex::encode(remote_status.genesis_hash),
             fork_hash = %hex::encode(remote_status.fork_id.hash),
-            "eth/69 Status chain identity and fork compatibility validated"
+            "eth Status chain identity and fork compatibility validated"
         );
 
         Ok(Self {
@@ -252,6 +272,11 @@ impl EthereumConnection {
             timeout: config.timeout,
             last_activity: Instant::now(),
         })
+    }
+
+    pub(crate) fn into_parts(self) -> (PeerInfo, Duration, RlpxReader, RlpxWriter) {
+        let (reader, writer) = self.rlpx.into_split();
+        (self.peer, self.timeout, reader, writer)
     }
 
     pub fn peer_info(&self) -> &PeerInfo {
@@ -273,7 +298,7 @@ impl EthereumConnection {
             .map_err(|_| {
                 ProtocolError::new(
                     ProtocolErrorKind::Transport,
-                    anyhow::anyhow!("eth/69 message send timed out"),
+                    anyhow::anyhow!("eth message send timed out"),
                 )
                 .with_stage("ACTIVE_SESSION_SEND")
                 .with_peer_client_id(self.peer.client_id.clone())
@@ -340,7 +365,7 @@ impl EthereumConnection {
             Some(message) => Ok(message),
             None => Err(ProtocolError::new(
                 ProtocolErrorKind::Transport,
-                anyhow::anyhow!("eth/69 message receive timed out"),
+                anyhow::anyhow!("eth message receive timed out"),
             )
             .with_stage("ACTIVE_SESSION_RECV")
             .with_peer_client_id(self.peer.client_id.clone())),
@@ -407,7 +432,7 @@ impl EthereumConnection {
             if code < ETH_MESSAGE_OFFSET {
                 return Err(ProtocolError::new(
                     ProtocolErrorKind::Message,
-                    anyhow::anyhow!("unexpected DevP2P message code {code} after eth/69 Status"),
+                    anyhow::anyhow!("unexpected DevP2P message code {code} after eth Status"),
                 )
                 .with_stage("ACTIVE_SESSION_DECODE")
                 .with_peer_client_id(self.peer.client_id.clone()));
@@ -441,16 +466,37 @@ impl EthereumConnection {
     }
 }
 
+fn encode_local_status(
+    status: &EthStatus,
+    eth_version: u16,
+    total_difficulty: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    match u32::from(eth_version) {
+        ETH68_PROTOCOL_VERSION => encode_eth68_status_message(status, total_difficulty),
+        ETH_PROTOCOL_VERSION => encode_status_message(status),
+        other => anyhow::bail!("unsupported eth Status protocol version {other}"),
+    }
+}
+
+fn decode_remote_status(message: &[u8], eth_version: u16) -> anyhow::Result<EthStatus> {
+    match u32::from(eth_version) {
+        ETH68_PROTOCOL_VERSION => decode_eth68_status_message(message).map(|(status, _)| status),
+        ETH_PROTOCOL_VERSION => decode_status_message(message),
+        other => anyhow::bail!("unsupported eth Status protocol version {other}"),
+    }
+}
+
 fn negotiate_eth(hello: &Hello) -> anyhow::Result<u16> {
     let remote_version = hello
         .capabilities
         .iter()
         .filter(|capability| capability.name == "eth")
         .map(|capability| capability.version)
-        .filter(|version| *version == ETH_PROTOCOL_VERSION as u16)
+        .filter(|version| SUPPORTED_ETH_VERSIONS.contains(version))
         .max();
-    remote_version
-        .ok_or_else(|| anyhow::anyhow!("no common eth capability version; client supports eth/69"))
+    remote_version.ok_or_else(|| {
+        anyhow::anyhow!("no common eth capability version; client supports eth/68 and eth/69")
+    })
 }
 
 fn verify_peer_identity(hello: &Hello, expected: &[u8; 64]) -> anyhow::Result<()> {
@@ -479,5 +525,44 @@ mod tests {
             "remote Hello node ID does not match the configured peer identity"
         );
         assert!(verify_peer_identity(&hello, &[0x11; 64]).is_ok());
+    }
+
+    #[test]
+    fn negotiates_highest_supported_eth_version() {
+        let both = Hello {
+            client_id: "geth".to_owned(),
+            capabilities: vec![
+                Capability {
+                    name: "eth".to_owned(),
+                    version: 68,
+                },
+                Capability {
+                    name: "eth".to_owned(),
+                    version: 69,
+                },
+            ],
+            node_id: [0x11; 64],
+        };
+        assert_eq!(negotiate_eth(&both).unwrap(), 69);
+
+        let eth68_only = Hello {
+            client_id: "erigon".to_owned(),
+            capabilities: vec![Capability {
+                name: "eth".to_owned(),
+                version: 68,
+            }],
+            node_id: [0x11; 64],
+        };
+        assert_eq!(negotiate_eth(&eth68_only).unwrap(), 68);
+
+        let old_only = Hello {
+            client_id: "old".to_owned(),
+            capabilities: vec![Capability {
+                name: "eth".to_owned(),
+                version: 67,
+            }],
+            node_id: [0x11; 64],
+        };
+        assert!(negotiate_eth(&old_only).is_err());
     }
 }
