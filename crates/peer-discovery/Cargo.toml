@@ -6,7 +6,9 @@ publish.workspace = true
 
 [dependencies]
 reth-discv4 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.7.0" }
+reth-network-peers = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.7.0" }
 tokio.workspace = true
 secp256k1.workspace = true
 tokio-stream = "0.1"
 hex.workspace = true
+tracing.workspace = true

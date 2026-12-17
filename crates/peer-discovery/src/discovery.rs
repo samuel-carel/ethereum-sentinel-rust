@@ -3,7 +3,9 @@ use crate::registry::PeerRegistry;
 use crate::selection::select_candidates;
 use reth_discv4::DiscoveryUpdate;
 use reth_discv4::{Discv4, Discv4Config, NodeRecord};
+use reth_network_peers::PeerId;
 use secp256k1::{SecretKey, rand};
+use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -37,7 +39,10 @@ pub async fn start_discovery(peers: &[Peer]) -> io::Result<Discv4> {
         config.bootstrap_nodes.insert(record);
     }
 
-    println!("Configured {} bootnodes", config.bootstrap_nodes.len());
+    tracing::debug!(
+        bootnodes = config.bootstrap_nodes.len(),
+        "configured discv4 bootnodes"
+    );
 
     let discovery = Discv4::spawn(local_address, local_record, secret_key, config).await?;
 
@@ -53,22 +58,54 @@ pub async fn observe_peers(
         .await
         .map_err(|error| io::Error::other(error.to_string()))?;
 
-    println!("Listening for discovered peers...");
+    let bootnode_ids = bootnode_node_ids(bootnodes);
+
+    tracing::debug!("listening for discovered peers");
 
     while let Some(update) = updates.next().await {
-        handle_update(update, bootnodes, registry);
+        handle_update(update, &bootnode_ids, registry);
     }
 
     Ok(())
 }
-fn handle_update(update: DiscoveryUpdate, bootnodes: &[Peer], registry: &mut PeerRegistry) {
+
+/// Returns the TCP endpoint and node ID to dial for a discovered record, or `None`
+/// when the record is a bootnode or advertises an unusable address or port.
+pub fn dialable_endpoint(
+    record: &NodeRecord,
+    bootnode_ids: &HashSet<[u8; 64]>,
+) -> Option<(SocketAddr, [u8; 64])> {
+    if record.tcp_port == 0
+        || record.address.is_unspecified()
+        || record.address.is_loopback()
+        || record.address.is_multicast()
+        || bootnode_ids.contains(&record.id.0)
+    {
+        return None;
+    }
+
+    Some((
+        SocketAddr::new(record.address, record.tcp_port),
+        record.id.0,
+    ))
+}
+
+fn bootnode_node_ids(bootnodes: &[Peer]) -> HashSet<[u8; 64]> {
+    bootnodes
+        .iter()
+        .filter_map(|peer| peer.id.parse::<PeerId>().ok())
+        .map(|id| id.0)
+        .collect()
+}
+
+fn handle_update(
+    update: DiscoveryUpdate,
+    bootnode_ids: &HashSet<[u8; 64]>,
+    registry: &mut PeerRegistry,
+) {
     match update {
         DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
-            let is_bootnode = bootnodes
-                .iter()
-                .any(|peer| peer.id.parse().ok() == Some(record.id));
-
-            if is_bootnode {
+            if dialable_endpoint(&record, bootnode_ids).is_none() {
                 return;
             }
 
@@ -80,18 +117,19 @@ fn handle_update(update: DiscoveryUpdate, bootnodes: &[Peer], registry: &mut Pee
             };
 
             if registry.insert(peer) {
-                println!("\n[NEW UNIQUE PEER]");
-                println!("Node ID: {:?}", record.id);
-                println!("IP: {}", record.address);
-                println!("TCP port: {}", record.tcp_port);
-                println!("UDP port: {}", record.udp_port);
-                println!("Total unique peers: {}", registry.len());
+                tracing::debug!(
+                    node_id = %format!("{:x}", record.id),
+                    ip = %record.address,
+                    tcp_port = record.tcp_port,
+                    total_unique = registry.len(),
+                    "discovered new unique peer"
+                );
             }
         }
 
         DiscoveryUpdate::Batch(updates) => {
             for update in updates {
-                handle_update(update, bootnodes, registry);
+                handle_update(update, bootnode_ids, registry);
             }
         }
 
@@ -126,4 +164,92 @@ pub async fn discover_candidates(
         .collect();
 
     Ok(candidates)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    const PUBLIC_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+    fn record(id_byte: u8, address: IpAddr, tcp_port: u16) -> NodeRecord {
+        NodeRecord {
+            id: PeerId::repeat_byte(id_byte),
+            address,
+            tcp_port,
+            udp_port: tcp_port,
+        }
+    }
+
+    #[test]
+    fn dialable_endpoint_accepts_public_record() {
+        let endpoint = dialable_endpoint(&record(7, PUBLIC_IP, 30303), &HashSet::new());
+
+        assert_eq!(
+            endpoint,
+            Some((SocketAddr::new(PUBLIC_IP, 30303), [7u8; 64]))
+        );
+    }
+
+    #[test]
+    fn dialable_endpoint_rejects_unusable_records() {
+        let unusable = [
+            record(7, PUBLIC_IP, 0),
+            record(7, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 30303),
+            record(7, IpAddr::V4(Ipv4Addr::LOCALHOST), 30303),
+            record(7, IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 30303),
+        ];
+
+        for record in unusable {
+            assert_eq!(dialable_endpoint(&record, &HashSet::new()), None);
+        }
+    }
+
+    #[test]
+    fn dialable_endpoint_rejects_bootnodes() {
+        let bootnode_ids = HashSet::from([[7u8; 64]]);
+
+        assert_eq!(
+            dialable_endpoint(&record(7, PUBLIC_IP, 30303), &bootnode_ids),
+            None
+        );
+        assert!(dialable_endpoint(&record(8, PUBLIC_IP, 30303), &bootnode_ids).is_some());
+    }
+
+    #[test]
+    fn bootnode_node_ids_parses_hex_identities() {
+        let bootnode = Peer {
+            id: "07".repeat(64),
+            ip: PUBLIC_IP,
+            tcp_port: 30303,
+            udp_port: 30303,
+        };
+
+        assert_eq!(bootnode_node_ids(&[bootnode]), HashSet::from([[7u8; 64]]));
+    }
+
+    #[test]
+    fn handle_update_skips_unusable_and_bootnode_records() {
+        let bootnode_ids = HashSet::from([[7u8; 64]]);
+        let mut registry = PeerRegistry::new();
+
+        handle_update(
+            DiscoveryUpdate::Added(record(7, PUBLIC_IP, 30303)),
+            &bootnode_ids,
+            &mut registry,
+        );
+        handle_update(
+            DiscoveryUpdate::Added(record(8, PUBLIC_IP, 0)),
+            &bootnode_ids,
+            &mut registry,
+        );
+        handle_update(
+            DiscoveryUpdate::Added(record(9, PUBLIC_IP, 30303)),
+            &bootnode_ids,
+            &mut registry,
+        );
+
+        assert_eq!(registry.len(), 1);
+    }
 }
