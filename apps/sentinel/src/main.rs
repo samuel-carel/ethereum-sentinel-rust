@@ -5,7 +5,7 @@ use ethereum_protocol::{
     run_peer_task,
 };
 use peer_discovery::bootnodes::load_bootnodes;
-use peer_discovery::discovery::start_discovery;
+use peer_discovery::discovery::{dialable_endpoint, start_discovery};
 use peer_discovery::peer::Peer as DiscoveredPeer;
 use reth_discv4::DiscoveryUpdate;
 use std::collections::{HashMap, HashSet};
@@ -345,24 +345,12 @@ fn push_valid_record(
     bootnode_ids: &HashSet<[u8; 64]>,
     out: &mut Vec<PeerTarget>,
 ) {
-    if record.tcp_port == 0
-        || record.address.is_unspecified()
-        || record.address.is_loopback()
-        || record.address.is_multicast()
-    {
-        return;
+    if let Some((endpoint, remote_id)) = dialable_endpoint(&record, bootnode_ids) {
+        out.push(PeerTarget {
+            endpoint,
+            remote_id,
+        });
     }
-    let hex_id = format!("{:x}", record.id);
-    let Ok(remote_id) = parse_node_id(&hex_id) else {
-        return;
-    };
-    if bootnode_ids.contains(&remote_id) {
-        return;
-    }
-    out.push(PeerTarget {
-        endpoint: SocketAddr::new(record.address, record.tcp_port),
-        remote_id,
-    });
 }
 
 fn collect_discovered_targets(
