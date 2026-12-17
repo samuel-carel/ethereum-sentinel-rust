@@ -18,7 +18,7 @@ bounded automatic reconnection.
 
 Start with:
 
-- [Library API and monitor example](docs/api.md)
+- [Library API, monitor example, and control plane](docs/api.md)
 - [Protocol support and limitations](docs/protocol-support.md)
 - [Architecture and workspace boundaries](docs/architecture.md)
 - [Development and local Geth testing](docs/development.md)

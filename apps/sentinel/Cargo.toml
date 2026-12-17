@@ -7,14 +7,23 @@ description = "Minimal CLI demonstrating ethereum-protocol"
 
 [dependencies]
 anyhow.workspace = true
+axum = "0.8"
 clap.workspace = true
 ethereum-protocol = { path = "../../crates/ethereum-protocol" }
 hex.workspace = true
 peer-discovery = { path = "../../crates/peer-discovery" }
 reth-discv4 = { git = "https://github.com/paradigmxyz/reth.git", tag = "v2.7.0" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+sysinfo = "0.37"
 tx-pipeline = { path = "../../crates/tx-pipeline" }
 tokio.workspace = true
-tokio-stream = "0.1"
+tokio-stream = { version = "0.1", features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
