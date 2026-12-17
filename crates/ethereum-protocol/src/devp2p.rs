@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::fmt;
 
 pub(crate) const HELLO_MESSAGE_CODE: u8 = 0;
 pub(crate) const DISCONNECT_MESSAGE_CODE: u8 = 1;
@@ -10,6 +11,93 @@ const MAX_HELLO_CAPABILITIES: usize = 64;
 const MAX_HELLO_SIZE: usize = 2048;
 const EMPTY_RLP_LIST: &[u8] = &[0xc0];
 const MAX_PING_PONG_PAYLOAD_SIZE: usize = 16;
+const MAX_DISCONNECT_PAYLOAD_SIZE: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisconnectReason {
+    Requested,
+    TcpError,
+    BreachOfProtocol,
+    UselessPeer,
+    TooManyPeers,
+    AlreadyConnected,
+    IncompatibleP2pVersion,
+    NullNodeIdentity,
+    ClientQuitting,
+    UnexpectedIdentity,
+    ConnectedToSelf,
+    ReadTimeout,
+    SubprotocolError,
+    Unknown(u8),
+}
+
+impl DisconnectReason {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            0x00 => Self::Requested,
+            0x01 => Self::TcpError,
+            0x02 => Self::BreachOfProtocol,
+            0x03 => Self::UselessPeer,
+            0x04 => Self::TooManyPeers,
+            0x05 => Self::AlreadyConnected,
+            0x06 => Self::IncompatibleP2pVersion,
+            0x07 => Self::NullNodeIdentity,
+            0x08 => Self::ClientQuitting,
+            0x09 => Self::UnexpectedIdentity,
+            0x0a => Self::ConnectedToSelf,
+            0x0b => Self::ReadTimeout,
+            0x10 => Self::SubprotocolError,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Requested => 0x00,
+            Self::TcpError => 0x01,
+            Self::BreachOfProtocol => 0x02,
+            Self::UselessPeer => 0x03,
+            Self::TooManyPeers => 0x04,
+            Self::AlreadyConnected => 0x05,
+            Self::IncompatibleP2pVersion => 0x06,
+            Self::NullNodeIdentity => 0x07,
+            Self::ClientQuitting => 0x08,
+            Self::UnexpectedIdentity => 0x09,
+            Self::ConnectedToSelf => 0x0a,
+            Self::ReadTimeout => 0x0b,
+            Self::SubprotocolError => 0x10,
+            Self::Unknown(code) => code,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::TcpError => "tcp_error",
+            Self::BreachOfProtocol => "breach_of_protocol",
+            Self::UselessPeer => "useless_peer",
+            Self::TooManyPeers => "too_many_peers",
+            Self::AlreadyConnected => "already_connected",
+            Self::IncompatibleP2pVersion => "incompatible_p2p_version",
+            Self::NullNodeIdentity => "null_node_identity",
+            Self::ClientQuitting => "client_quitting",
+            Self::UnexpectedIdentity => "unexpected_identity",
+            Self::ConnectedToSelf => "connected_to_self",
+            Self::ReadTimeout => "read_timeout",
+            Self::SubprotocolError => "subprotocol_error",
+            Self::Unknown(_) => "unknown",
+        }
+    }
+}
+
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(code) => write!(formatter, "unknown (0x{code:02x})"),
+            other => write!(formatter, "{} (0x{:02x})", other.as_str(), other.code()),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Capability {
@@ -126,9 +214,66 @@ pub(crate) fn decode_hello(frame: &[u8]) -> Result<Hello> {
 }
 
 pub(crate) fn encode_disconnect() -> Vec<u8> {
+    let mut list = rlp::RlpStream::new_list(1);
+    list.append(&DisconnectReason::Requested.code());
+    let encoded_list = list.out();
+    let payload = snap::raw::Encoder::new()
+        .compress_vec(&encoded_list)
+        .unwrap_or_else(|_| encoded_list.to_vec());
     let mut frame = encode_message_code(DISCONNECT_MESSAGE_CODE);
-    frame.extend_from_slice(&rlp::encode(&0u8));
+    frame.extend_from_slice(&payload);
     frame
+}
+
+fn parse_disconnect_rlp(bytes: &[u8]) -> Result<DisconnectReason> {
+    anyhow::ensure!(!bytes.is_empty(), "empty DevP2P Disconnect payload");
+    let item = rlp::Rlp::new(bytes);
+    anyhow::ensure!(
+        item.payload_info()?.total() == bytes.len(),
+        "trailing bytes after DevP2P Disconnect payload"
+    );
+    let code: u8 = if item.is_list() {
+        anyhow::ensure!(
+            item.item_count()? == 1,
+            "DevP2P Disconnect list must contain exactly 1 reason code"
+        );
+        item.val_at(0)?
+    } else {
+        item.as_val()?
+    };
+    Ok(DisconnectReason::from_code(code))
+}
+
+fn try_decompress_disconnect(payload: &[u8]) -> Result<Vec<u8>> {
+    let decompressed_len = snap::raw::decompress_len(payload)
+        .context("reading Snappy length for DevP2P Disconnect")?;
+    anyhow::ensure!(
+        decompressed_len <= MAX_DISCONNECT_PAYLOAD_SIZE,
+        "DevP2P Disconnect payload exceeds {MAX_DISCONNECT_PAYLOAD_SIZE} bytes"
+    );
+    snap::raw::Decoder::new()
+        .decompress_vec(payload)
+        .context("decompressing DevP2P Disconnect payload")
+}
+
+pub(crate) fn decode_disconnect_reason(
+    payload: &[u8],
+    prefer_snappy: bool,
+) -> Result<DisconnectReason> {
+    if prefer_snappy {
+        if let Ok(decompressed) = try_decompress_disconnect(payload)
+            && let Ok(reason) = parse_disconnect_rlp(&decompressed)
+        {
+            return Ok(reason);
+        }
+        parse_disconnect_rlp(payload)
+    } else {
+        if let Ok(reason) = parse_disconnect_rlp(payload) {
+            return Ok(reason);
+        }
+        let decompressed = try_decompress_disconnect(payload)?;
+        parse_disconnect_rlp(&decompressed)
+    }
 }
 
 fn encode_empty_compressed_message(code: u8) -> Result<Vec<u8>> {
@@ -229,5 +374,43 @@ mod tests {
             .compress_vec(&stream.out())
             .unwrap();
         assert!(decode_ping_or_pong_payload(&non_empty).is_err());
+    }
+
+    #[test]
+    fn decodes_disconnect_reasons_compressed_and_uncompressed() {
+        let encoded = encode_disconnect();
+        let (code, payload) = parse_message(&encoded).unwrap();
+        assert_eq!(code, DISCONNECT_MESSAGE_CODE);
+        assert_eq!(
+            decode_disconnect_reason(payload, true).unwrap(),
+            DisconnectReason::Requested
+        );
+
+        let mut list = rlp::RlpStream::new_list(1);
+        list.append(&0x04u8);
+        let raw_too_many = list.out();
+        let compressed_too_many = snap::raw::Encoder::new()
+            .compress_vec(&raw_too_many)
+            .unwrap();
+        assert_eq!(
+            decode_disconnect_reason(&compressed_too_many, true).unwrap(),
+            DisconnectReason::TooManyPeers
+        );
+        assert_eq!(
+            decode_disconnect_reason(&compressed_too_many, false).unwrap(),
+            DisconnectReason::TooManyPeers
+        );
+        assert_eq!(
+            decode_disconnect_reason(&raw_too_many, false).unwrap(),
+            DisconnectReason::TooManyPeers
+        );
+        assert_eq!(
+            decode_disconnect_reason(&rlp::encode(&0x10u8), false).unwrap(),
+            DisconnectReason::SubprotocolError
+        );
+        assert_eq!(
+            decode_disconnect_reason(&rlp::encode(&0x42u8), false).unwrap(),
+            DisconnectReason::Unknown(0x42)
+        );
     }
 }
