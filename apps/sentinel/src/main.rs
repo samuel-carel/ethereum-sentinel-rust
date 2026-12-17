@@ -1,4 +1,4 @@
-use clap::Parser;
+﻿use clap::Parser;
 use ethereum_protocol::{
     ConnectionConfig, EthMessage, EthStatus, MultiPeerConfig, PeerEvent, PeerInfo, PeerPool,
     PeerTarget, PoolSnapshot, SessionAttemptRecord, SessionConfig, SessionManager, SharedStatus,
@@ -8,7 +8,7 @@ use peer_discovery::bootnodes::load_bootnodes;
 use peer_discovery::discovery::start_discovery;
 use peer_discovery::peer::Peer as DiscoveredPeer;
 use reth_discv4::DiscoveryUpdate;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::net::SocketAddr;
@@ -340,35 +340,65 @@ fn load_discovery_bootnodes(custom_path: Option<&Path>) -> anyhow::Result<Vec<Di
         .collect()
 }
 
-fn collect_discovered_targets(
-    update: DiscoveryUpdate,
+fn push_valid_record(
+    record: reth_discv4::NodeRecord,
     bootnode_ids: &HashSet<[u8; 64]>,
     out: &mut Vec<PeerTarget>,
 ) {
+    if record.tcp_port == 0
+        || record.address.is_unspecified()
+        || record.address.is_loopback()
+        || record.address.is_multicast()
+    {
+        return;
+    }
+    let hex_id = format!("{:x}", record.id);
+    let Ok(remote_id) = parse_node_id(&hex_id) else {
+        return;
+    };
+    if bootnode_ids.contains(&remote_id) {
+        return;
+    }
+    out.push(PeerTarget {
+        endpoint: SocketAddr::new(record.address, record.tcp_port),
+        remote_id,
+    });
+}
+
+fn collect_discovered_targets(
+    update: DiscoveryUpdate,
+    bootnode_ids: &HashSet<[u8; 64]>,
+    expected_fork_hash: Option<[u8; 4]>,
+    out: &mut Vec<PeerTarget>,
+    enr_filtered: &mut u64,
+    seen_forks: &mut HashMap<[u8; 4], u64>,
+) {
     match update {
-        DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
-            if record.tcp_port == 0
-                || record.address.is_unspecified()
-                || record.address.is_loopback()
-                || record.address.is_multicast()
+        DiscoveryUpdate::EnrForkId(record, fork_id) => {
+            *seen_forks.entry(fork_id.hash.0).or_insert(0) += 1;
+            if let Some(expected) = expected_fork_hash
+                && fork_id.hash.0 != expected
             {
+                *enr_filtered += 1;
                 return;
             }
-            let hex_id = format!("{:x}", record.id);
-            let Ok(remote_id) = parse_node_id(&hex_id) else {
-                return;
-            };
-            if bootnode_ids.contains(&remote_id) {
-                return;
+            push_valid_record(record, bootnode_ids, out);
+        }
+        DiscoveryUpdate::Added(record) | DiscoveryUpdate::DiscoveredAtCapacity(record) => {
+            if expected_fork_hash.is_none() {
+                push_valid_record(record, bootnode_ids, out);
             }
-            out.push(PeerTarget {
-                endpoint: SocketAddr::new(record.address, record.tcp_port),
-                remote_id,
-            });
         }
         DiscoveryUpdate::Batch(batch) => {
             for item in batch {
-                collect_discovered_targets(item, bootnode_ids, out);
+                collect_discovered_targets(
+                    item,
+                    bootnode_ids,
+                    expected_fork_hash,
+                    out,
+                    enr_filtered,
+                    seen_forks,
+                );
             }
         }
         _ => {}
@@ -377,6 +407,7 @@ fn collect_discovered_targets(
 
 async fn run_discovery_stream(
     bootnodes_path: Option<PathBuf>,
+    expected_fork_hash: Option<[u8; 4]>,
     discovered_tx: mpsc::Sender<PeerTarget>,
     shutdown: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
@@ -392,6 +423,7 @@ async fn run_discovery_stream(
         stage = "DISCOVERY_STARTED",
         local_addr = %discovery.local_addr(),
         bootnodes = bootnodes.len(),
+        enr_fork_filter = ?expected_fork_hash.map(hex::encode),
         "discv4 live discovery started"
     );
     let mut updates = discovery
@@ -409,13 +441,19 @@ async fn run_discovery_stream(
             ticker.tick().await;
             if let Ok(Ok(records)) =
                 tokio::time::timeout(Duration::from_secs(3), lookup_disc.lookup_random()).await
+                && expected_fork_hash.is_none()
             {
                 let mut batch = Vec::with_capacity(records.len());
+                let mut ignored = 0u64;
+                let mut ignored_forks = HashMap::new();
                 for record in records {
                     collect_discovered_targets(
                         DiscoveryUpdate::Added(record),
                         &lookup_bootnodes,
+                        None,
                         &mut batch,
+                        &mut ignored,
+                        &mut ignored_forks,
                     );
                 }
                 for target in batch {
@@ -428,12 +466,23 @@ async fn run_discovery_stream(
     });
 
     let mut buffer = Vec::new();
+    let mut enr_accepted = 0u64;
+    let mut enr_filtered = 0u64;
+    let mut seen_forks: HashMap<[u8; 4], u64> = HashMap::new();
     while !shutdown.load(Ordering::Relaxed) {
         match tokio::time::timeout(Duration::from_millis(500), updates.next()).await {
             Ok(Some(update)) => {
                 buffer.clear();
-                collect_discovered_targets(update, &bootnode_ids, &mut buffer);
+                collect_discovered_targets(
+                    update,
+                    &bootnode_ids,
+                    expected_fork_hash,
+                    &mut buffer,
+                    &mut enr_filtered,
+                    &mut seen_forks,
+                );
                 for target in buffer.drain(..) {
+                    enr_accepted += 1;
                     if discovered_tx.send(target).await.is_err() {
                         lookup_handle.abort();
                         discovery.terminate();
@@ -447,8 +496,16 @@ async fn run_discovery_stream(
     }
     lookup_handle.abort();
     discovery.terminate();
+    let mut forks: Vec<(String, u64)> = seen_forks
+        .into_iter()
+        .map(|(h, c)| (hex::encode(h), c))
+        .collect();
+    forks.sort_by_key(|a| std::cmp::Reverse(a.1));
     tracing::info!(
         stage = "DISCOVERY_STOPPED",
+        enr_accepted,
+        enr_filtered,
+        top_forks = ?forks.into_iter().take(10).collect::<Vec<_>>(),
         "discv4 live discovery stopped cleanly"
     );
     Ok(())
@@ -813,10 +870,13 @@ async fn main() -> anyhow::Result<()> {
         let (discovered_rx, discovery_handle) = if args.discover {
             let (tx, rx) = mpsc::channel::<PeerTarget>(1024);
             let bootnodes_path = args.bootnodes.clone();
+            let expected_fork_hash =
+                (args.mainnet || args.fork_hash.is_some()).then_some(local_status.fork_id.hash);
             let discovery_shutdown = Arc::clone(&shutdown);
             let handle = tokio::spawn(async move {
                 if let Err(error) =
-                    run_discovery_stream(bootnodes_path, tx, discovery_shutdown).await
+                    run_discovery_stream(bootnodes_path, expected_fork_hash, tx, discovery_shutdown)
+                        .await
                 {
                     tracing::error!(stage = "DISCOVERY_ERROR", %error, "discv4 discovery stopped with error");
                 }
