@@ -188,6 +188,17 @@ impl PeerPool {
         true
     }
 
+    /// Remove a queued candidate and its cooldown without affecting active sessions.
+    pub fn remove_candidate(&mut self, id: &[u8; 64]) -> bool {
+        let removed = self.queued_ids.remove(id);
+        self.fresh_candidates
+            .retain(|candidate| &candidate.remote_id != id);
+        self.retry_candidates
+            .retain(|candidate| &candidate.remote_id != id);
+        self.cooldowns.remove(id);
+        removed
+    }
+
     /// Selects the next batch of peers to dial while `active < target_peers`,
     /// always prioritizing fresh candidates over retries.
     pub fn next_dials(&mut self, now: Instant) -> Vec<PeerTarget> {
@@ -983,6 +994,22 @@ mod tests {
         let retry = pool.next_dials(t0 + Duration::from_secs(61));
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].remote_id, [1; 64]);
+    }
+
+    #[test]
+    fn removing_candidates_clears_fresh_and_retry_queues() {
+        let mut pool = PeerPool::new(MultiPeerConfig::default());
+        let target = peer_target(9);
+        assert!(pool.add_candidate(target.clone()));
+        assert!(pool.remove_candidate(&target.remote_id));
+        assert!(pool.next_dials(Instant::now()).is_empty());
+        assert!(pool.add_candidate(target.clone()));
+        let now = Instant::now();
+        assert_eq!(pool.next_dials(now), vec![target.clone()]);
+        pool.on_session_ended(target.remote_id, SessionOutcome::HandshakeFailed, None, now);
+        assert!(pool.remove_candidate(&target.remote_id));
+        assert!(pool.next_dials(now + Duration::from_secs(60)).is_empty());
+        assert!(pool.add_candidate(target));
     }
 
     #[test]

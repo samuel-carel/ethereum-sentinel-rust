@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ethereum Sentinel</title>
+  <link rel="stylesheet" href="/dashboard.css">
+</head>
+<body>
+  <h1>Ethereum Sentinel</h1>
+  <div id="connection" class="muted" role="status" aria-live="polite">Connecting to local control plane…</div>
+  <form id="authentication">
+    <label for="token">Bearer token (optional for local read-only access)</label>
+    <input id="token" type="password" autocomplete="off">
+    <button type="submit">Use token</button>
+  </form>
+  <p><button id="shutdown" type="button">Request graceful shutdown</button> <button id="export" type="button">Export snapshot</button> <span id="action-result" role="status" aria-live="polite"></span></p>
+  <p><button id="pause-discovery" type="button">Pause discovery</button> <button id="resume-discovery" type="button">Resume discovery</button></p>
+  <form id="log-level"><label for="level">Log level</label> <select id="level"><option>error</option><option>warn</option><option selected>info</option><option>debug</option><option>trace</option><option>off</option></select> <button type="submit">Apply</button></form>
+  <form id="add-peer"><label for="enode">Add static peer (enode URL)</label> <input id="enode" type="text" required> <button type="submit">Add peer</button></form>
+  <p id="summary" aria-live="polite"></p>
+  <div class="grid">
+    <section><h2 class="tip" tabindex="0" data-tip="Node health, network identity and chain head as seen by Sentinel.">Server health</h2><div id="server"></div></section>
+    <section><h2 class="tip" tabindex="0" data-tip="Peer discovery: candidates verified or rejected by the discovery service.">Discovery</h2><div id="discovery"></div></section>
+    <section><h2 class="tip" tabindex="0" data-tip="Transaction announcements, bodies and relay counters since start.">Transaction pipeline</h2><div id="transactions"></div></section>
+    <section><h2 class="tip" tabindex="0" data-tip="CPU and memory used by the Sentinel process.">Process resources</h2><div id="resources"></div></section>
+  </div>
+  <section><h2>Recent history (up to 10 minutes)</h2>
+    <label for="history-metric">Metric</label>
+    <select id="history-metric"><option value="connected_peers">Connected peers</option><option value="message_rate">ETH messages/s</option><option value="drop_rate">Relay drops/s</option><option value="cpu_percent">CPU %</option><option value="resident_memory_bytes">Resident bytes</option></select>
+    <canvas id="history-chart" width="900" height="180" role="img" aria-label="Recent metric history"></canvas>
+    <p id="history-caption" class="muted"></p>
+  </section>
+  <section><h2>Recent activity</h2>
+    <label for="activity-filter">Filter activity</label> <input id="activity-filter" type="search">
+    <ul id="activity-list"></ul>
+  </section>
+  <section id="peers"><h2>Peers and sessions</h2>
+    <label for="peer-filter">Filter peers</label> <input id="peer-filter" type="search">
+    <label for="peer-sort">Sort by</label>
+    <select id="peer-sort"><option value="endpoint">Endpoint</option><option value="state">State</option><option value="client_id">Client</option></select>
+    <div id="peer-table"></div>
+    <p><button id="peer-prev" type="button">Previous</button> <span id="peer-page" aria-live="polite"></span> <button id="peer-next" type="button">Next</button></p>
+  </section>
+  <script src="/dashboard.js" defer></script>
+</body>
+</html>
