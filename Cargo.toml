@@ -3,6 +3,7 @@ members = [
     "crates/ethereum-protocol",
     "crates/tx-pipeline",
     "apps/sentinel",
+    "apps/tx-testkit",
     "crates/peer-discovery",
 ]
 resolver = "3"

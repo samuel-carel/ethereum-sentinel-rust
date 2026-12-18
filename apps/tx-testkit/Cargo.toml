@@ -1,0 +1,18 @@
+[package]
+name = "tx-testkit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Local test tools: send signed test transactions to a node and verify sentinel receptions"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ethereum-protocol = { path = "../../crates/ethereum-protocol" }
+hex.workspace = true
+rlp.workspace = true
+secp256k1.workspace = true
+serde_json.workspace = true
+tiny-keccak.workspace = true
+tokio.workspace = true
+tx-pipeline = { path = "../../crates/tx-pipeline" }

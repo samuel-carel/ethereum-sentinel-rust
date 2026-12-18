@@ -15,6 +15,9 @@ bounded automatic reconnection.
   deduplication, fetching, relay planning and reception log (`tx_pipeline`).
 - [`apps/sentinel/`](apps/sentinel/) — CLI binary (`sentinel`), which depends
   on the protocol library and contains no protocol implementation.
+- [`apps/tx-testkit/`](apps/tx-testkit/) — local test tool (`tx-testkit`):
+  sends signed test transactions to a local node and verifies that the
+  sentinel received them.
 
 Start with:
 
@@ -25,6 +28,7 @@ Start with:
 - [eth/69 Status implementation notes](docs/eth69-status.md)
 - [RLPx handshake debugging report](docs/handshake-debugging.md)
 - [Transaction pipeline: reception, deduplication and relay](docs/tx-pipeline.md)
+- [End-to-end test with real transactions on a local Geth](docs/local-tx-test.md)
 
 Run checks from the workspace root:
 
